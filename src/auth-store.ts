@@ -3,40 +3,13 @@ import {
   BufferJSON,
   initAuthCreds,
   proto,
-  type AuthenticationState
+  type AuthenticationState,
+  type SignalDataTypeMap
 } from "@whiskeysockets/baileys";
 
+import { randomUUID } from "node:crypto";
 import { supabase } from "./supabase.js";
 import { encrypt, decrypt } from "./crypto.js";
-
-type AuthRow = {
-  record_type: string;
-  key_type: string;
-  key_id: string;
-  ciphertext: string;
-  iv: string;
-  auth_tag: string;
-};
-
-async function getSessionId(): Promise<string> {
-  const { data, error } = await supabase
-    .from("jarvis_session_state")
-    .select("session_id")
-    .eq("id", 1)
-    .single();
-
-  if (error) {
-    throw new Error(`Could not load session ID: ${error.message}`);
-  }
-
-  if (!data?.session_id) {
-    throw new Error(
-      "Session ID has not been initialized. Initialize the fresh session before starting Baileys."
-    );
-  }
-
-  return data.session_id;
-}
 
 function serialize(value: unknown): string {
   return JSON.stringify(value, BufferJSON.replacer);
@@ -44,6 +17,47 @@ function serialize(value: unknown): string {
 
 function deserialize<T>(value: string): T {
   return JSON.parse(value, BufferJSON.reviver) as T;
+}
+
+export async function ensureSessionId(): Promise<string> {
+  const { data, error } = await supabase
+    .from("jarvis_session_state")
+    .select("session_id")
+    .eq("id", 1)
+    .maybeSingle();
+
+  if (error) throw new Error("Could not read session state.");
+
+  if (data?.session_id) return data.session_id;
+
+  const sessionId = randomUUID();
+
+  const { error: saveError } = await supabase
+    .from("jarvis_session_state")
+    .upsert(
+      {
+        id: 1,
+        session_id: sessionId,
+        status: "idle",
+        encryption_version: 1,
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: "id" }
+    );
+
+  if (saveError) {
+    const { data: retry } = await supabase
+      .from("jarvis_session_state")
+      .select("session_id")
+      .eq("id", 1)
+      .maybeSingle();
+
+    if (retry?.session_id) return retry.session_id;
+
+    throw new Error("Could not initialize the new session.");
+  }
+
+  return sessionId;
 }
 
 async function readRecord(
@@ -61,19 +75,16 @@ async function readRecord(
     .eq("key_id", keyId)
     .maybeSingle();
 
-  if (error) {
-    throw new Error(`Auth record read failed: ${error.message}`);
-  }
-
+  if (error) throw new Error("Auth record read failed.");
   if (!data) return null;
 
-  const plaintext = decrypt({
-    ciphertext: data.ciphertext,
-    iv: data.iv,
-    auth_tag: data.auth_tag
-  });
-
-  return deserialize(plaintext);
+  return deserialize(
+    decrypt({
+      ciphertext: data.ciphertext,
+      iv: data.iv,
+      auth_tag: data.auth_tag
+    })
+  );
 }
 
 async function writeRecord(
@@ -103,16 +114,14 @@ async function writeRecord(
       }
     );
 
-  if (error) {
-    throw new Error(`Auth record save failed: ${error.message}`);
-  }
+  if (error) throw new Error("Auth record save failed.");
 }
 
 export async function createSupabaseAuthState(): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
 }> {
-  const sessionId = await getSessionId();
+  const sessionId = await ensureSessionId();
 
   const savedCreds = await readRecord(
     sessionId,
@@ -122,54 +131,49 @@ export async function createSupabaseAuthState(): Promise<{
   );
 
   const creds = savedCreds
-    ? deserialize<ReturnType<typeof initAuthCreds>>(
-        serialize(savedCreds)
-      )
+    ? savedCreds as AuthenticationState["creds"]
     : initAuthCreds();
 
   const keys: AuthenticationState["keys"] = {
-    get: async (type, ids) => {
-      const result: Record<string, unknown> = {};
+    get: async <T extends keyof SignalDataTypeMap>(
+      type: T,
+      ids: string[]
+    ) => {
+      const result: {
+        [id: string]: SignalDataTypeMap[T]
+      } = {};
 
-      if (ids.length === 0) {
-        return result as Awaited<
-          ReturnType<AuthenticationState["keys"]["get"]>
-        >;
-      }
+      if (ids.length === 0) return result;
 
       const { data, error } = await supabase
         .from("jarvis_auth_state")
         .select("key_id,ciphertext,iv,auth_tag")
         .eq("session_id", sessionId)
         .eq("record_type", "key")
-        .eq("key_type", type)
+        .eq("key_type", String(type))
         .in("key_id", ids);
 
-      if (error) {
-        throw new Error(`Signal key read failed: ${error.message}`);
-      }
+      if (error) throw new Error("Signal key read failed.");
 
-      for (const row of (data || []) as AuthRow[]) {
-        const value = decrypt({
-          ciphertext: row.ciphertext,
-          iv: row.iv,
-          auth_tag: row.auth_tag
-        });
+      for (const row of data ?? []) {
+        let value = deserialize<unknown>(
+          decrypt({
+            ciphertext: row.ciphertext,
+            iv: row.iv,
+            auth_tag: row.auth_tag
+          })
+        );
 
-        let parsed = deserialize<unknown>(value);
-
-        if (type === "app-state-sync-key" && parsed) {
-          parsed = proto.Message.AppStateSyncKeyData.fromObject(
-            parsed as Record<string, never>
+        if (type === "app-state-sync-key" && value) {
+          value = proto.Message.AppStateSyncKeyData.fromObject(
+            value as Record<string, never>
           );
         }
 
-        result[row.key_id] = parsed;
+        result[row.key_id] = value as SignalDataTypeMap[T];
       }
 
-      return result as Awaited<
-        ReturnType<AuthenticationState["keys"]["get"]>
-      >;
+      return result;
     },
 
     set: async (data) => {
@@ -187,9 +191,7 @@ export async function createSupabaseAuthState(): Promise<{
               .eq("key_id", keyId);
 
             if (error) {
-              throw new Error(
-                `Signal key deletion failed: ${error.message}`
-              );
+              throw new Error("Signal key deletion failed.");
             }
 
             continue;
@@ -203,6 +205,23 @@ export async function createSupabaseAuthState(): Promise<{
             value
           );
         }
+      }
+    },
+
+    listIds: async function* <T extends keyof SignalDataTypeMap>(
+      type: T
+    ): AsyncGenerator<string> {
+      const { data, error } = await supabase
+        .from("jarvis_auth_state")
+        .select("key_id")
+        .eq("session_id", sessionId)
+        .eq("record_type", "key")
+        .eq("key_type", String(type));
+
+      if (error) throw new Error("Signal key listing failed.");
+
+      for (const row of data ?? []) {
+        yield row.key_id;
       }
     }
   };
@@ -221,22 +240,19 @@ export async function createSupabaseAuthState(): Promise<{
       state.creds
     );
 
+    const now = new Date().toISOString();
+
     const { error } = await supabase
       .from("jarvis_session_state")
       .update({
-        last_saved_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
+        last_saved_at: now,
+        updated_at: now
       })
       .eq("id", 1)
       .eq("session_id", sessionId);
 
-    if (error) {
-      throw new Error(`Session timestamp update failed: ${error.message}`);
-    }
+    if (error) throw new Error("Session timestamp update failed.");
   };
 
-  return {
-    state,
-    saveCreds
-  };
+  return { state, saveCreds };
 }
