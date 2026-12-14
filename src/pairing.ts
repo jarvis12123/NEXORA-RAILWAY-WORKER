@@ -1,6 +1,7 @@
 
 import { supabase } from "./supabase.js";
 import { decrypt } from "./crypto.js";
+
 import {
   startSocket,
   disconnectSocket
@@ -32,9 +33,15 @@ export async function startPairingRequest(
     throw new Error("Pairing request is no longer active.");
   }
 
+  if (!data.expires_at) {
+    throw new Error("Pairing expiry is unavailable.");
+  }
+
+  const expiresAt = new Date(data.expires_at).getTime();
+
   if (
-    !data.expires_at ||
-    new Date(data.expires_at).getTime() <= Date.now()
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= Date.now()
   ) {
     throw new Error("Pairing request has expired.");
   }
@@ -61,7 +68,12 @@ export async function startPairingRequest(
     }
   }
 
-  await startSocket(pairingId, method, phone);
+  await startSocket(
+    pairingId,
+    method,
+    phone,
+    expiresAt
+  );
 }
 
 export async function disconnectPairing(
@@ -73,17 +85,21 @@ export async function disconnectPairing(
 
   await disconnectSocket();
 
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("jarvis_pairing_state")
     .select("pairing_id,status")
     .eq("id", 1)
     .maybeSingle();
 
+  if (error) {
+    throw new Error("Could not read pairing state.");
+  }
+
   if (
     data?.pairing_id &&
     ["starting", "qr", "code", "connected"].includes(data.status)
   ) {
-    const { error } = await supabase
+    const { error: updateError } = await supabase
       .from("jarvis_pairing_state")
       .update({
         status: "disconnected",
@@ -94,7 +110,7 @@ export async function disconnectPairing(
       .eq("id", 1)
       .eq("pairing_id", data.pairing_id);
 
-    if (error) {
+    if (updateError) {
       throw new Error("Could not update pairing state.");
     }
   }
