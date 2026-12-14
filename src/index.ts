@@ -8,6 +8,7 @@ import {
 import { timingSafeEqual } from "node:crypto";
 
 import { config } from "./config.js";
+
 import {
   startPairingRequest,
   disconnectPairing,
@@ -17,6 +18,7 @@ import {
   resumeSavedSession,
   shutdownWorker,
   startHeartbeat,
+  healthSnapshot,
 } from "./worker.js";
 
 import { supabase } from "./supabase.js";
@@ -109,6 +111,65 @@ function isValidUuid(value: unknown): value is string {
   );
 }
 
+async function handleStatusRequest(
+  res: ServerResponse,
+): Promise<void> {
+  const snapshot = healthSnapshot();
+
+  const { data: session, error } = await supabase
+    .from("jarvis_session_state")
+    .select(
+      "status,connected_at,last_saved_at,updated_at",
+    )
+    .eq("id", 1)
+    .maybeSingle();
+
+  if (error) {
+    console.error(
+      "Could not retrieve session status:",
+      error.message,
+    );
+
+    sendJson(res, 503, {
+      success: false,
+      error: "Could not retrieve session status",
+    });
+
+    return;
+  }
+
+  const sessionStatus =
+    typeof session?.status === "string"
+      ? session.status
+      : "unknown";
+
+  const connected =
+    sessionStatus === "connected" &&
+    snapshot.socket_active === true;
+
+  sendJson(res, 200, {
+    success: true,
+    service: "NEXORA WhatsApp Worker",
+
+    worker: {
+      status: snapshot.status,
+      active_mode: snapshot.active_mode,
+      socket_active: snapshot.socket_active,
+      heartbeat_at: snapshot.heartbeat_at,
+    },
+
+    whatsapp: {
+      connected,
+      session_status: sessionStatus,
+      connected_at: session?.connected_at ?? null,
+      last_saved_at: session?.last_saved_at ?? null,
+      updated_at: session?.updated_at ?? null,
+    },
+
+    timestamp: new Date().toISOString(),
+  });
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -148,6 +209,12 @@ async function handleRequest(
       error: "Unauthorized",
     });
 
+    return;
+  }
+
+  // Authenticated worker status endpoint
+  if (method === "GET" && pathname === "/status") {
+    await handleStatusRequest(res);
     return;
   }
 
@@ -250,7 +317,10 @@ const server = createServer((req, res) => {
       return;
     }
 
-    console.error("Request processing failed:", message);
+    console.error(
+      "Request processing failed:",
+      message,
+    );
 
     sendJson(res, 500, {
       success: false,
@@ -293,7 +363,9 @@ server.listen(PORT, "0.0.0.0", () => {
     } catch (error) {
       console.error(
         "Worker startup initialization failed:",
-        error instanceof Error ? error.message : "Unknown error",
+        error instanceof Error
+          ? error.message
+          : "Unknown error",
       );
     }
   })();
@@ -321,7 +393,9 @@ async function gracefulShutdown(
   } catch (error) {
     console.error(
       "Worker shutdown failed:",
-      error instanceof Error ? error.message : "Unknown error",
+      error instanceof Error
+        ? error.message
+        : "Unknown error",
     );
   }
 
