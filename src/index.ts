@@ -1,13 +1,27 @@
 
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+
 import { timingSafeEqual } from "node:crypto";
 
 import { config } from "./config.js";
-import { startPairing, disconnectPairing } from "./pairing.js";
-import { resumeSavedSession, shutdownWorker } from "./worker.js";
+import {
+  startPairingRequest,
+  disconnectPairing,
+} from "./pairing.js";
+
+import {
+  resumeSavedSession,
+  shutdownWorker,
+  startHeartbeat,
+} from "./worker.js";
+
 import { supabase } from "./supabase.js";
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = config.port;
 const MAX_BODY_SIZE = 16 * 1024;
 
 let shuttingDown = false;
@@ -19,7 +33,7 @@ function sendJson(
   statusCode: number,
   data: JsonObject,
 ): void {
-  if (res.headersSent) return;
+  if (res.headersSent || res.destroyed) return;
 
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
@@ -33,17 +47,23 @@ function sendJson(
 function isAuthorized(req: IncomingMessage): boolean {
   const header = req.headers.authorization;
 
-  if (!header?.startsWith("Bearer ")) return false;
+  if (!header?.startsWith("Bearer ")) {
+    return false;
+  }
 
   const supplied = Buffer.from(header.slice(7));
-  const expected = Buffer.from(config.WORKER_API_TOKEN);
+  const expected = Buffer.from(config.workerApiToken);
 
-  if (supplied.length !== expected.length) return false;
+  if (supplied.length !== expected.length) {
+    return false;
+  }
 
   return timingSafeEqual(supplied, expected);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<JsonObject> {
+async function readJsonBody(
+  req: IncomingMessage,
+): Promise<JsonObject> {
   const chunks: Buffer[] = [];
   let totalSize = 0;
 
@@ -61,7 +81,9 @@ async function readJsonBody(req: IncomingMessage): Promise<JsonObject> {
     chunks.push(buffer);
   }
 
-  if (totalSize === 0) return {};
+  if (totalSize === 0) {
+    return {};
+  }
 
   const parsed: unknown = JSON.parse(
     Buffer.concat(chunks).toString("utf8"),
@@ -92,11 +114,13 @@ async function handleRequest(
   res: ServerResponse,
 ): Promise<void> {
   const method = req.method || "GET";
+
   const pathname = new URL(
     req.url || "/",
     `http://${req.headers.host || "localhost"}`,
   ).pathname;
 
+  // Public health endpoint
   if (method === "GET" && pathname === "/health") {
     sendJson(res, 200, {
       success: true,
@@ -104,6 +128,7 @@ async function handleRequest(
       status: shuttingDown ? "shutting_down" : "running",
       timestamp: new Date().toISOString(),
     });
+
     return;
   }
 
@@ -112,14 +137,17 @@ async function handleRequest(
       success: false,
       error: "Worker is shutting down",
     });
+
     return;
   }
 
+  // API authentication
   if (!isAuthorized(req)) {
     sendJson(res, 401, {
       success: false,
       error: "Unauthorized",
     });
+
     return;
   }
 
@@ -128,9 +156,11 @@ async function handleRequest(
       success: false,
       error: "Method not allowed",
     });
+
     return;
   }
 
+  // Start pairing
   if (pathname === "/pairing/start") {
     const body = await readJsonBody(req);
 
@@ -139,6 +169,7 @@ async function handleRequest(
         success: false,
         error: "Invalid pairingId",
       });
+
       return;
     }
 
@@ -147,10 +178,11 @@ async function handleRequest(
         success: false,
         error: "Method must be qr or code",
       });
+
       return;
     }
 
-    await startPairing(
+    await startPairingRequest(
       body.pairingId,
       body.method,
     );
@@ -159,9 +191,11 @@ async function handleRequest(
       success: true,
       message: "Pairing request accepted",
     });
+
     return;
   }
 
+  // Disconnect while preserving saved authentication
   if (pathname === "/pairing/disconnect") {
     const body = await readJsonBody(req);
 
@@ -170,6 +204,7 @@ async function handleRequest(
         success: false,
         error: "preserveSession must be true",
       });
+
       return;
     }
 
@@ -179,6 +214,7 @@ async function handleRequest(
       success: true,
       message: "Worker disconnected. Saved session preserved.",
     });
+
     return;
   }
 
@@ -198,6 +234,7 @@ const server = createServer((req, res) => {
         success: false,
         error: "Request body too large",
       });
+
       return;
     }
 
@@ -209,10 +246,11 @@ const server = createServer((req, res) => {
         success: false,
         error: "Invalid JSON request",
       });
+
       return;
     }
 
-    console.error("Request processing failed");
+    console.error("Request processing failed:", message);
 
     sendJson(res, 500, {
       success: false,
@@ -226,45 +264,68 @@ server.listen(PORT, "0.0.0.0", () => {
 
   void (async () => {
     try {
+      // Start worker heartbeat
+      await startHeartbeat();
+
+      console.log("Worker heartbeat started.");
+
+      // Recover only previously active sessions
       const { data: session, error } = await supabase
         .from("jarvis_session_state")
         .select("status")
         .eq("id", 1)
         .maybeSingle();
 
-      if (error) throw error;
+      if (error) {
+        throw error;
+      }
 
-      // Resume only sessions that were active before restart.
-      // A manually disconnected session must remain disconnected.
       if (
         session?.status === "connected" ||
         session?.status === "connecting"
       ) {
         console.log("Resuming saved WhatsApp session...");
+
         await resumeSavedSession();
       } else {
         console.log("No active session to resume.");
       }
-    } catch {
-      console.error("Worker startup session recovery failed.");
+    } catch (error) {
+      console.error(
+        "Worker startup initialization failed:",
+        error instanceof Error ? error.message : "Unknown error",
+      );
     }
   })();
 });
 
-async function gracefulShutdown(signal: string): Promise<void> {
+async function gracefulShutdown(
+  signal: string,
+): Promise<void> {
   if (shuttingDown) return;
 
   shuttingDown = true;
+
   console.log(`Received ${signal}. Shutting down...`);
 
-  server.close();
+  const closePromise = new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+
+  server.closeIdleConnections();
 
   try {
     await shutdownWorker();
+
     console.log("Worker shutdown completed.");
-  } catch {
-    console.error("Worker shutdown encountered an error.");
+  } catch (error) {
+    console.error(
+      "Worker shutdown failed:",
+      error instanceof Error ? error.message : "Unknown error",
+    );
   }
+
+  await closePromise;
 
   process.exit(0);
 }
