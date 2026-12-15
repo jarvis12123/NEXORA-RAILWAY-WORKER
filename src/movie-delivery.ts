@@ -220,7 +220,6 @@ async function downloadMovie(url: string): Promise<Buffer> {
     signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
   });
 
-  // Read the response body once and explicitly validate it.
   const responseBody = response.body;
 
   if (!response.ok || !responseBody) {
@@ -242,8 +241,8 @@ async function downloadMovie(url: string): Promise<Buffer> {
     response.headers.get("content-type") || ""
   )
     .split(";")[0]
-    .trim()
-    .toLowerCase();
+    ?.trim()
+    .toLowerCase() ?? "";
 
   if (
     contentType &&
@@ -254,7 +253,6 @@ async function downloadMovie(url: string): Promise<Buffer> {
     throw new Error("Unsupported file type.");
   }
 
-  // TypeScript-safe response body handling.
   const reader = responseBody.getReader();
 
   const chunks: Uint8Array[] = [];
@@ -385,7 +383,6 @@ async function processTask(
       throw new Error("Could not update task status.");
     }
 
-    // Renew the task lease while processing.
     leaseTimer = setInterval(() => {
       void updateTask(task, "sending").catch(() => {
         console.error("Movie task lease renewal failed.");
@@ -403,7 +400,6 @@ async function processTask(
         throw new Error("WhatsApp connection is unavailable.");
       }
 
-      // Confirm task ownership before each file.
       if (!(await updateTask(task, "sending"))) {
         throw new Error("Task lease is no longer valid.");
       }
