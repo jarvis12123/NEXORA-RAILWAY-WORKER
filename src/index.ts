@@ -21,6 +21,11 @@ import {
   healthSnapshot,
 } from "./worker.js";
 
+import {
+  startMovieDeliveryProcessor,
+  stopMovieDeliveryProcessor,
+} from "./movie-delivery.js";
+
 import { supabase } from "./supabase.js";
 
 const PORT = config.port;
@@ -368,6 +373,19 @@ server.listen(PORT, "0.0.0.0", () => {
           : "Unknown error",
       );
     }
+
+    // Start the movie queue processor.
+    // It waits until WhatsApp is connected before claiming tasks.
+    try {
+      startMovieDeliveryProcessor();
+    } catch (error) {
+      console.error(
+        "Movie delivery processor startup failed:",
+        error instanceof Error
+          ? error.message
+          : "Unknown error",
+      );
+    }
   })();
 });
 
@@ -379,6 +397,9 @@ async function gracefulShutdown(
   shuttingDown = true;
 
   console.log(`Received ${signal}. Shutting down...`);
+
+  // Stop accepting new movie delivery tasks.
+  stopMovieDeliveryProcessor();
 
   const closePromise = new Promise<void>((resolve) => {
     server.close(() => resolve());
