@@ -30,12 +30,18 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInProgress = false;
 
 function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
 }
 
 function validJid(value: unknown): value is string {
-  return typeof value === "string" &&
-    /^\d{8,15}@s\.whatsapp\.net$/.test(value);
+  return (
+    typeof value === "string" &&
+    /^\d{8,15}@s\.whatsapp\.net$/.test(value)
+  );
 }
 
 function validDirectUrl(value: string): boolean {
@@ -43,14 +49,16 @@ function validDirectUrl(value: string): boolean {
     const url = new URL(value);
     const host = url.hostname.toLowerCase();
 
-    return url.protocol === "https:" &&
+    return (
+      url.protocol === "https:" &&
       !url.username &&
       !url.password &&
       !url.port &&
       (
         host.endsWith(".r2.cloudflarestorage.com") ||
         host.endsWith(".r2.dev")
-      );
+      )
+    );
   } catch {
     return false;
   }
@@ -70,17 +78,27 @@ async function updateTask(
     }
   );
 
-  return !error && data === true;
+  if (error) {
+    console.error("Movie task status update failed.");
+    return false;
+  }
+
+  return data === true;
 }
 
 async function claimTask(): Promise<DeliveryTask | null> {
   const { data, error } = await supabase.rpc(
     "claim_next_jarvis_movie_delivery_task",
-    { p_worker_id: config.workerInstanceId }
+    {
+      p_worker_id: config.workerInstanceId
+    }
   );
 
   if (error || !data) {
-    if (error) console.error("Movie queue claim failed.");
+    if (error) {
+      console.error("Movie queue claim failed.");
+    }
+
     return null;
   }
 
@@ -97,15 +115,25 @@ async function claimTask(): Promise<DeliveryTask | null> {
   return {
     task_id: row.task_id,
     recipient_jid: row.recipient_jid,
-    attempt_count: typeof row.attempt_count === "number" ? row.attempt_count : 1,
-    max_attempts: typeof row.max_attempts === "number" ? row.max_attempts : 3
+    attempt_count:
+      typeof row.attempt_count === "number"
+        ? row.attempt_count
+        : 1,
+    max_attempts:
+      typeof row.max_attempts === "number"
+        ? row.max_attempts
+        : 3
   };
 }
 
-async function resolveFiles(taskId: string): Promise<ResolvedFile[]> {
+async function resolveFiles(
+  taskId: string
+): Promise<ResolvedFile[]> {
   const baseUrl = config.movieCenterApiUrl.replace(/\/+$/, "");
 
-  if (!baseUrl) throw new Error("Movie Center API URL is missing.");
+  if (!baseUrl) {
+    throw new Error("Movie Center API URL is missing.");
+  }
 
   const response = await fetch(
     `${baseUrl}/api/worker/tasks/${encodeURIComponent(taskId)}/resolve`,
@@ -121,37 +149,70 @@ async function resolveFiles(taskId: string): Promise<ResolvedFile[]> {
     }
   );
 
-  const payload: unknown = await response.json().catch(() => null);
+  const payload: unknown = await response
+    .json()
+    .catch(() => null);
 
-  if (!response.ok || !isRecord(payload) || payload.success !== true) {
+  if (
+    !response.ok ||
+    !isRecord(payload) ||
+    payload.success !== true
+  ) {
     throw new Error("Movie quality resolution failed.");
   }
 
-  if (!Array.isArray(payload.files) || payload.files.length === 0 || payload.files.length > 20) {
+  if (
+    !Array.isArray(payload.files) ||
+    payload.files.length === 0 ||
+    payload.files.length > 20
+  ) {
     throw new Error("Invalid movie file list.");
   }
 
   const files: ResolvedFile[] = [];
 
   for (const item of payload.files) {
-    if (!isRecord(item)) throw new Error("Invalid movie file.");
+    if (!isRecord(item)) {
+      throw new Error("Invalid movie file.");
+    }
 
-    const quality = typeof item.quality === "string" ? item.quality.trim() : "";
-    const fileName = typeof item.fileName === "string" ? item.fileName.trim() : "";
-    const directUrl = typeof item.directUrl === "string" ? item.directUrl.trim() : "";
+    const quality =
+      typeof item.quality === "string"
+        ? item.quality.trim()
+        : "";
 
-    if (!quality || quality.length > 100 || !validDirectUrl(directUrl)) {
+    const fileName =
+      typeof item.fileName === "string"
+        ? item.fileName.trim()
+        : "";
+
+    const directUrl =
+      typeof item.directUrl === "string"
+        ? item.directUrl.trim()
+        : "";
+
+    if (
+      !quality ||
+      quality.length > 100 ||
+      !validDirectUrl(directUrl)
+    ) {
       throw new Error("Invalid movie download information.");
     }
 
-    files.push({ quality, fileName, directUrl });
+    files.push({
+      quality,
+      fileName,
+      directUrl
+    });
   }
 
   return files;
 }
 
 async function downloadMovie(url: string): Promise<Buffer> {
-  if (!validDirectUrl(url)) throw new Error("Untrusted download URL.");
+  if (!validDirectUrl(url)) {
+    throw new Error("Untrusted download URL.");
+  }
 
   const response = await fetch(url, {
     cache: "no-store",
@@ -159,17 +220,27 @@ async function downloadMovie(url: string): Promise<Buffer> {
     signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
   });
 
-  if (!response.ok || !response.body) {
+  // Read the response body once and explicitly validate it.
+  const responseBody = response.body;
+
+  if (!response.ok || !responseBody) {
     throw new Error("Movie download failed.");
   }
 
-  const contentLength = Number(response.headers.get("content-length") || 0);
+  const contentLength = Number(
+    response.headers.get("content-length") || 0
+  );
 
-  if (contentLength > MAX_FILE_BYTES) {
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > MAX_FILE_BYTES
+  ) {
     throw new Error("Movie file exceeds the 60 MB limit.");
   }
 
-  const contentType = (response.headers.get("content-type") || "")
+  const contentType = (
+    response.headers.get("content-type") || ""
+  )
     .split(";")[0]
     .trim()
     .toLowerCase();
@@ -183,15 +254,25 @@ async function downloadMovie(url: string): Promise<Buffer> {
     throw new Error("Unsupported file type.");
   }
 
-  const reader = response.body.getReader();
+  // TypeScript-safe response body handling.
+  const reader = responseBody.getReader();
+
   const chunks: Uint8Array[] = [];
   let total = 0;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
+      const result = await reader.read();
+
+      if (result.done) {
+        break;
+      }
+
+      const value = result.value;
+
+      if (!value) {
+        continue;
+      }
 
       total += value.byteLength;
 
@@ -206,20 +287,30 @@ async function downloadMovie(url: string): Promise<Buffer> {
     reader.releaseLock();
   }
 
-  if (total === 0) throw new Error("Downloaded file is empty.");
+  if (total === 0) {
+    throw new Error("Downloaded file is empty.");
+  }
 
   return Buffer.concat(chunks, total);
 }
 
-function safeFileName(value: string, quality: string): string {
+function safeFileName(
+  value: string,
+  quality: string
+): string {
   let name = value
     .replace(/[\\/]/g, "_")
     .replace(/[^\p{L}\p{N}._ -]/gu, "")
     .trim()
     .slice(0, 140);
 
-  if (!name) name = `Movie-${quality}`;
-  if (!name.toLowerCase().endsWith(".mp4")) name += ".mp4";
+  if (!name) {
+    name = `Movie-${quality}`;
+  }
+
+  if (!name.toLowerCase().endsWith(".mp4")) {
+    name += ".mp4";
+  }
 
   return name;
 }
@@ -248,7 +339,9 @@ async function failTask(
       completed_at: now,
       lease_expires_at: null,
       updated_at: now,
-      attempt_count: deliveryStarted ? task.max_attempts : task.attempt_count,
+      attempt_count: deliveryStarted
+        ? task.max_attempts
+        : task.attempt_count,
       next_retry_at: deliveryStarted
         ? null
         : new Date(Date.now() + retryDelay).toISOString()
@@ -261,16 +354,22 @@ async function failTask(
     console.error("Could not update failed task status.");
   }
 
-  console.error("Movie delivery failed.", JSON.stringify({
-    taskId: task.task_id,
-    stage,
-    deliveryStarted
-  }));
+  console.error(
+    "Movie delivery failed.",
+    JSON.stringify({
+      taskId: task.task_id,
+      stage,
+      deliveryStarted
+    })
+  );
 }
 
-async function processTask(task: DeliveryTask): Promise<void> {
+async function processTask(
+  task: DeliveryTask
+): Promise<void> {
   let stage = "validation";
   let deliveryStarted = false;
+
   let leaseTimer: ReturnType<typeof setInterval> | null = null;
 
   try {
@@ -286,7 +385,7 @@ async function processTask(task: DeliveryTask): Promise<void> {
       throw new Error("Could not update task status.");
     }
 
-    // Extend the task lease while this worker is processing it.
+    // Renew the task lease while processing.
     leaseTimer = setInterval(() => {
       void updateTask(task, "sending").catch(() => {
         console.error("Movie task lease renewal failed.");
@@ -296,6 +395,7 @@ async function processTask(task: DeliveryTask): Promise<void> {
     leaseTimer.unref();
 
     stage = "quality resolution";
+
     const files = await resolveFiles(task.task_id);
 
     for (const file of files) {
@@ -303,15 +403,17 @@ async function processTask(task: DeliveryTask): Promise<void> {
         throw new Error("WhatsApp connection is unavailable.");
       }
 
-      // Renew lease before each file.
+      // Confirm task ownership before each file.
       if (!(await updateTask(task, "sending"))) {
         throw new Error("Task lease is no longer valid.");
       }
 
       stage = `download ${file.quality}`;
+
       const buffer = await downloadMovie(file.directUrl);
 
       stage = `WhatsApp delivery ${file.quality}`;
+
       deliveryStarted = true;
 
       try {
@@ -332,22 +434,39 @@ async function processTask(task: DeliveryTask): Promise<void> {
       throw new Error("Could not confirm task completion.");
     }
 
-    console.log("Movie delivery completed.", task.task_id);
+    console.log(
+      "Movie delivery completed.",
+      task.task_id
+    );
   } catch {
-    await failTask(task, stage, deliveryStarted);
+    await failTask(
+      task,
+      stage,
+      deliveryStarted
+    );
   } finally {
-    if (leaseTimer) clearInterval(leaseTimer);
+    if (leaseTimer) {
+      clearInterval(leaseTimer);
+    }
   }
 }
 
 async function pollQueue(): Promise<void> {
-  if (pollInProgress || !isWhatsAppReady()) return;
+  if (
+    pollInProgress ||
+    !isWhatsAppReady()
+  ) {
+    return;
+  }
 
   pollInProgress = true;
 
   try {
     const task = await claimTask();
-    if (task) await processTask(task);
+
+    if (task) {
+      await processTask(task);
+    }
   } catch {
     console.error("Movie queue polling failed.");
   } finally {
@@ -356,7 +475,12 @@ async function pollQueue(): Promise<void> {
 }
 
 export function startMovieDeliveryProcessor(): void {
-  if (pollTimer || !config.movieCenterApiUrl) return;
+  if (
+    pollTimer ||
+    !config.movieCenterApiUrl
+  ) {
+    return;
+  }
 
   console.log("Movie delivery processor started.");
 
