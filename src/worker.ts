@@ -815,3 +815,41 @@ export function healthSnapshot() {
     heartbeat_at: new Date().toISOString()
   };
 }
+
+export function isWhatsAppReady(): boolean {
+  return Boolean(
+    active &&
+    active.wasConnected &&
+    !active.manualStop
+  );
+}
+
+export async function sendMovieDocument(
+  recipientJid: string,
+  buffer: Buffer,
+  fileName: string,
+  quality: string
+): Promise<void> {
+  const current = active;
+
+  if (
+    !current ||
+    !current.wasConnected ||
+    current.manualStop
+  ) {
+    throw new Error("WhatsApp is not connected.");
+  }
+
+  await current.socket.sendMessage(recipientJid, {
+    document: buffer,
+    mimetype: "video/mp4",
+    fileName,
+    caption: [
+      "J.A.R.V.I.S. MOVIE CENTER",
+      "",
+      `Quality: ${quality}`,
+      "",
+      "Powered by NEXORA"
+    ].join("\n")
+  });
+}
