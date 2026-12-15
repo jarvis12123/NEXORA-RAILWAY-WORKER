@@ -1,16 +1,14 @@
-
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { Readable, Transform } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 
 import {
   DeleteObjectCommand,
+  GetObjectCommand,
   S3Client
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
-import {
-  GetObjectCommand
-} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 import { config } from "./config.js";
@@ -38,15 +36,40 @@ type JsonRecord = Record<string, unknown>;
 type UploadedMovie = {
   key: string;
   signedUrl: string;
+  bytes: number;
+};
+
+type ProbeResult = {
+  duration: number;
 };
 
 const POLL_INTERVAL_MS = 5_000;
 const LEASE_RENEW_INTERVAL_MS = 60_000;
-const MAX_FILE_BYTES = Math.floor(1.99 * 1024 * 1024 * 1024);
+
+const GB = 1_000_000_000;
+
+const SINGLE_FILE_LIMIT = 1_990_000_000;
+const TWO_PART_LIMIT = 3_000_000_000;
+const MAX_SOURCE_BYTES = 4_000_000_000;
+
+const TARGET_PART_BYTES = 1_750_000_000;
+const MAX_PART_BYTES = 1_900_000_000;
+
 const DOWNLOAD_TIMEOUT_MS = 45 * 60 * 1000;
+const PROCESS_TIMEOUT_MS = 45 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 45_000;
-const SIGNED_URL_TTL_SECONDS = 15 * 60;
+
+const SIGNED_URL_TTL_SECONDS = 60 * 60;
 const MULTIPART_PART_SIZE = 16 * 1024 * 1024;
+
+const MAX_RECURSIVE_SPLITS = 8;
+
+class SegmentTooLargeError extends Error {
+  constructor() {
+    super("FFmpeg segment exceeded the maximum size.");
+    this.name = "SegmentTooLargeError";
+  }
+}
 
 const s3 = new S3Client({
   endpoint: config.awsEndpoint,
@@ -96,6 +119,27 @@ function validDirectUrl(value: string): boolean {
   }
 }
 
+function safeFileName(
+  value: string,
+  quality: string
+): string {
+  let name = value
+    .replace(/[\\/]/g, "_")
+    .replace(/[^\p{L}\p{N}._ -]/gu, "")
+    .trim()
+    .slice(0, 140);
+
+  if (!name) {
+    name = `Movie-${quality}`;
+  }
+
+  if (!name.toLowerCase().endsWith(".mp4")) {
+    name += ".mp4";
+  }
+
+  return name;
+}
+
 async function updateTask(
   task: DeliveryTask,
   status: "sending" | "sent" | "failed",
@@ -121,16 +165,7 @@ async function updateTask(
     return false;
   }
 
-  if (data !== true) {
-    console.error("Movie task RPC did not update the task.", {
-      taskId: task.task_id,
-      status
-    });
-
-    return false;
-  }
-
-  return true;
+  return data === true;
 }
 
 async function claimTask(): Promise<DeliveryTask | null> {
@@ -258,27 +293,6 @@ async function resolveFiles(
   return files;
 }
 
-function safeFileName(
-  value: string,
-  quality: string
-): string {
-  let name = value
-    .replace(/[\\/]/g, "_")
-    .replace(/[^\p{L}\p{N}._ -]/gu, "")
-    .trim()
-    .slice(0, 140);
-
-  if (!name) {
-    name = `Movie-${quality}`;
-  }
-
-  if (!name.toLowerCase().endsWith(".mp4")) {
-    name += ".mp4";
-  }
-
-  return name;
-}
-
 async function deleteBucketObject(key: string): Promise<void> {
   try {
     await s3.send(
@@ -292,13 +306,97 @@ async function deleteBucketObject(key: string): Promise<void> {
   }
 }
 
+async function signedObjectUrl(key: string): Promise<string> {
+  return getSignedUrl(
+    s3,
+    new GetObjectCommand({
+      Bucket: config.awsBucketName,
+      Key: key,
+      ResponseContentType: "video/mp4",
+      ResponseContentDisposition: "attachment"
+    }),
+    {
+      expiresIn: SIGNED_URL_TTL_SECONDS
+    }
+  );
+}
+
 /**
- * Downloads the provider file as a stream and uploads it
- * to the private Railway Bucket using multipart upload.
- *
- * The file is not accumulated into a Node.js Buffer.
+ * Uploads a stream to the private Railway Bucket.
+ * The stream is size-limited and never accumulated in memory.
  */
-async function uploadMovieToBucket(
+async function uploadStream(
+  stream: Readable,
+  key: string,
+  maximumBytes: number,
+  contentLength?: number
+): Promise<number> {
+  let totalBytes = 0;
+  let limitExceeded = false;
+
+  const guard = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      totalBytes += chunk.length;
+
+      if (totalBytes > maximumBytes) {
+        limitExceeded = true;
+        callback(new Error("STREAM_SIZE_LIMIT"));
+        return;
+      }
+
+      callback(null, chunk);
+    }
+  });
+
+  stream.on("error", (error) => {
+    guard.destroy(error);
+  });
+
+  stream.pipe(guard);
+
+  const upload = new Upload({
+    client: s3,
+    params: {
+      Bucket: config.awsBucketName,
+      Key: key,
+      Body: guard,
+      ContentType: "video/mp4",
+      CacheControl: "private, no-store",
+      ...(contentLength && contentLength > 0
+        ? { ContentLength: contentLength }
+        : {})
+    },
+    queueSize: 2,
+    partSize: MULTIPART_PART_SIZE,
+    leavePartsOnError: false
+  });
+
+  try {
+    await upload.done();
+
+    if (totalBytes <= 0) {
+      throw new Error("Empty uploaded file.");
+    }
+
+    return totalBytes;
+  } catch (error) {
+    stream.destroy();
+    guard.destroy();
+
+    await upload.abort().catch(() => undefined);
+
+    if (limitExceeded) {
+      throw new SegmentTooLargeError();
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * Downloads a provider file directly into Railway Bucket.
+ */
+async function uploadOriginalMovie(
   url: string,
   taskId: string
 ): Promise<UploadedMovie> {
@@ -334,31 +432,196 @@ async function uploadMovieToBucket(
   }
 
   const rawLength = response.headers.get("content-length");
-  const contentLength = rawLength ? Number(rawLength) : 0;
+  const contentLength = rawLength ? Number(rawLength) : undefined;
 
   if (
-    rawLength &&
-    (!Number.isSafeInteger(contentLength) ||
+    contentLength !== undefined &&
+    (
+      !Number.isSafeInteger(contentLength) ||
       contentLength <= 0 ||
-      contentLength > MAX_FILE_BYTES)
+      contentLength > MAX_SOURCE_BYTES
+    )
   ) {
     await response.body.cancel().catch(() => undefined);
-    throw new Error("Movie file exceeds the 1.99 GiB limit.");
+    throw new Error("Movie file exceeds the 4 GB limit.");
   }
 
-  const key = `movie-temp/${taskId}/${randomUUID()}.mp4`;
+  const key = `movie-temp/${taskId}/source-${randomUUID()}.mp4`;
 
+  const source = Readable.fromWeb(
+    response.body as unknown as NodeReadableStream<Uint8Array>
+  );
+
+  try {
+    const bytes = await uploadStream(
+      source,
+      key,
+      MAX_SOURCE_BYTES,
+      contentLength
+    );
+
+    return {
+      key,
+      bytes,
+      signedUrl: await signedObjectUrl(key)
+    };
+  } catch (error) {
+    await deleteBucketObject(key);
+    throw error;
+  }
+}
+
+/**
+ * Runs ffprobe against a private signed URL.
+ */
+async function probeMovie(url: string): Promise<ProbeResult> {
+  const child = spawn(
+    "ffprobe",
+    [
+      "-v", "error",
+      "-show_entries", "format=duration:stream=codec_type",
+      "-of", "json",
+      url
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"]
+    }
+  );
+
+  let stdout = "";
+  let stderr = "";
+
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+
+    if (stdout.length > 128_000) {
+      child.kill("SIGKILL");
+    }
+  });
+
+  child.stderr.on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-8_000);
+  });
+
+  const exitCode = await new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("FFprobe timed out."));
+    }, 120_000);
+
+    timer.unref();
+
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolve(code ?? 1);
+    });
+  });
+
+  if (exitCode !== 0) {
+    void stderr;
+    throw new Error("Could not inspect movie file.");
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error("Invalid FFprobe output.");
+  }
+
+  if (!isRecord(parsed) || !isRecord(parsed.format)) {
+    throw new Error("Movie metadata is unavailable.");
+  }
+
+  const duration = Number(parsed.format.duration);
+
+  const streams = Array.isArray(parsed.streams)
+    ? parsed.streams
+    : [];
+
+  const hasVideo = streams.some(
+    (stream) =>
+      isRecord(stream) &&
+      stream.codec_type === "video"
+  );
+
+  if (
+    !hasVideo ||
+    !Number.isFinite(duration) ||
+    duration <= 0
+  ) {
+    throw new Error("Invalid movie video or duration.");
+  }
+
+  return { duration };
+}
+
+/**
+ * Runs FFmpeg and streams the MP4 output straight into S3.
+ * No large local temporary file is created.
+ */
+async function renderSegment(
+  sourceUrl: string,
+  taskId: string,
+  startSeconds: number,
+  durationSeconds: number
+): Promise<UploadedMovie> {
+  const key = `movie-temp/${taskId}/part-${randomUUID()}.mp4`;
+
+  const child = spawn(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-nostdin",
+
+      "-ss", startSeconds.toFixed(3),
+      "-i", sourceUrl,
+      "-t", durationSeconds.toFixed(3),
+
+      "-map", "0:v:0",
+      "-map", "0:a?",
+
+      "-c", "copy",
+      "-avoid_negative_ts", "make_zero",
+
+      "-movflags",
+      "+frag_keyframe+empty_moov+default_base_moof",
+
+      "-f", "mp4",
+      "pipe:1"
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"]
+    }
+  );
+
+  let stderr = "";
   let totalBytes = 0;
-  let uploaded = false;
+  let limitExceeded = false;
 
-  const sizeGuard = new Transform({
+  child.stderr.setEncoding("utf8");
+
+  child.stderr.on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-8_000);
+  });
+
+  const guard = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       totalBytes += chunk.length;
 
-      if (totalBytes > MAX_FILE_BYTES) {
-        callback(
-          new Error("Movie file exceeds the 1.99 GiB limit.")
-        );
+      if (totalBytes > MAX_PART_BYTES) {
+        limitExceeded = true;
+        callback(new Error("SEGMENT_TOO_LARGE"));
         return;
       }
 
@@ -366,67 +629,156 @@ async function uploadMovieToBucket(
     }
   });
 
-  const source = Readable.fromWeb(
-    response.body as unknown as NodeReadableStream<Uint8Array>
-  );
+  child.stdout.pipe(guard);
 
-  source.on("error", (error) => {
-    sizeGuard.destroy(error);
-  });
-
-  source.pipe(sizeGuard);
-
-  try {
-    const upload = new Upload({
-      client: s3,
-      params: {
-        Bucket: config.awsBucketName,
-        Key: key,
-        Body: sizeGuard,
-        ContentType: "video/mp4",
-        CacheControl: "private, no-store",
-        ...(contentLength > 0
-          ? { ContentLength: contentLength }
-          : {})
-      },
-      queueSize: 2,
-      partSize: MULTIPART_PART_SIZE,
-      leavePartsOnError: false
-    });
-
-    await upload.done();
-
-    uploaded = true;
-
-    if (totalBytes <= 0) {
-      throw new Error("Downloaded movie file is empty.");
-    }
-
-    const command = new GetObjectCommand({
+  const upload = new Upload({
+    client: s3,
+    params: {
       Bucket: config.awsBucketName,
       Key: key,
-      ResponseContentType: "video/mp4",
-      ResponseContentDisposition: "attachment"
+      Body: guard,
+      ContentType: "video/mp4",
+      CacheControl: "private, no-store"
+    },
+    queueSize: 2,
+    partSize: MULTIPART_PART_SIZE,
+    leavePartsOnError: false
+  });
+
+  const exitPromise = new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("FFmpeg processing timed out."));
+    }, PROCESS_TIMEOUT_MS);
+
+    timer.unref();
+
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
     });
 
-    const signedUrl = await getSignedUrl(s3, command, {
-      expiresIn: SIGNED_URL_TTL_SECONDS
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolve(code ?? 1);
     });
+  });
+
+  try {
+    const [, exitCode] = await Promise.all([
+      upload.done(),
+      exitPromise
+    ]);
+
+    if (exitCode !== 0 || totalBytes <= 0) {
+      throw new Error("FFmpeg processing failed.");
+    }
 
     return {
       key,
-      signedUrl
+      bytes: totalBytes,
+      signedUrl: await signedObjectUrl(key)
     };
   } catch (error) {
-    source.destroy();
-    sizeGuard.destroy();
+    child.kill("SIGKILL");
+    child.stdout.destroy();
+    guard.destroy();
 
-    if (uploaded) {
-      await deleteBucketObject(key);
+    await upload.abort().catch(() => undefined);
+    await deleteBucketObject(key);
+
+    if (limitExceeded) {
+      throw new SegmentTooLargeError();
     }
 
+    void stderr;
     throw error;
   }
+}
+
+/**
+ * If a segment exceeds 1.9 GB, divide its time range again.
+ * The maximum recursion depth prevents unlimited processing.
+ */
+async function renderSegmentSafely(
+  sourceUrl: string,
+  taskId: string,
+  startSeconds: number,
+  durationSeconds: number,
+  depth = 0
+): Promise<UploadedMovie[]> {
+  try {
+    const segment = await renderSegment(
+      sourceUrl,
+      taskId,
+      startSeconds,
+      durationSeconds
+    );
+
+    return [segment];
+  } catch (error) {
+    if (
+      !(error instanceof SegmentTooLargeError) ||
+      depth >= MAX_RECURSIVE_SPLITS ||
+      durationSeconds < 10
+    ) {
+      throw error;
+    }
+
+    const firstDuration = durationSeconds / 2;
+    const secondDuration = durationSeconds - firstDuration;
+
+    const first = await renderSegmentSafely(
+      sourceUrl,
+      taskId,
+      startSeconds,
+      firstDuration,
+      depth + 1
+    );
+
+    const second = await renderSegmentSafely(
+      sourceUrl,
+      taskId,
+      startSeconds + firstDuration,
+      secondDuration,
+      depth + 1
+    );
+
+    return [...first, ...second];
+  }
+}
+
+function getInitialPartCount(bytes: number): number {
+  if (bytes <= SINGLE_FILE_LIMIT) {
+    return 1;
+  }
+
+  if (bytes <= TWO_PART_LIMIT) {
+    return 2;
+  }
+
+  return Math.max(
+    2,
+    Math.ceil(bytes / TARGET_PART_BYTES)
+  );
+}
+
+async function sendUploadedMovie(
+  task: DeliveryTask,
+  uploaded: UploadedMovie,
+  fileName: string,
+  quality: string
+): Promise<void> {
+  if (!isWhatsAppReady()) {
+    throw new Error("WhatsApp connection is unavailable.");
+  }
+
+  await sendMovieDocument(
+    task.recipient_jid,
+    uploaded.signedUrl,
+    fileName,
+    quality
+  );
 }
 
 async function failTask(
@@ -456,6 +808,109 @@ async function failTask(
     stage,
     deliveryStarted
   });
+}
+
+async function processSingleFile(
+  task: DeliveryTask,
+  file: ResolvedFile,
+  source: UploadedMovie
+): Promise<void> {
+  let deliveryStarted = false;
+
+  try {
+    if (source.bytes > SINGLE_FILE_LIMIT) {
+      throw new Error("Single document exceeds the allowed size.");
+    }
+
+    deliveryStarted = true;
+
+    await sendUploadedMovie(
+      task,
+      source,
+      safeFileName(file.fileName, file.quality),
+      file.quality
+    );
+  } finally {
+    if (deliveryStarted) {
+      await deleteBucketObject(source.key);
+    }
+  }
+}
+
+async function processSplitFile(
+  task: DeliveryTask,
+  file: ResolvedFile,
+  source: UploadedMovie
+): Promise<void> {
+  const probe = await probeMovie(source.signedUrl);
+
+  const initialPartCount = getInitialPartCount(source.bytes);
+
+  const durationPerPart =
+    probe.duration / initialPartCount;
+
+  const parts: UploadedMovie[] = [];
+
+  try {
+    for (let index = 0; index < initialPartCount; index++) {
+      const start = index * durationPerPart;
+
+      const duration =
+        index === initialPartCount - 1
+          ? probe.duration - start
+          : durationPerPart;
+
+      const rendered = await renderSegmentSafely(
+        source.signedUrl,
+        task.task_id,
+        start,
+        duration
+      );
+
+      parts.push(...rendered);
+    }
+
+    if (parts.length === 0) {
+      throw new Error("FFmpeg did not create any movie parts.");
+    }
+
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+
+      if (!part) {
+        throw new Error("Movie part is missing.");
+      }
+
+      if (part.bytes > MAX_PART_BYTES) {
+        throw new Error("Movie part exceeds the 1.9 GB limit.");
+      }
+
+      if (!(await updateTask(task, "sending"))) {
+        throw new Error("Task lease is no longer valid.");
+      }
+
+      const partNumber = index + 1;
+      const totalParts = parts.length;
+
+      const partName =
+        safeFileName(file.fileName, file.quality)
+          .replace(/\.mp4$/i, "") +
+        `-Part-${partNumber}-of-${totalParts}.mp4`;
+
+      await sendUploadedMovie(
+        task,
+        part,
+        partName,
+        `${file.quality} • Part ${partNumber}/${totalParts}`
+      );
+
+      await deleteBucketObject(part.key);
+    }
+  } finally {
+    for (const part of parts) {
+      await deleteBucketObject(part.key);
+    }
+  }
 }
 
 async function processTask(
@@ -504,28 +959,45 @@ async function processTask(
 
       stage = `download ${file.quality}`;
 
-      const uploaded = await uploadMovieToBucket(
+      const source = await uploadOriginalMovie(
         file.directUrl,
         task.task_id
       );
 
       try {
-        if (!isWhatsAppReady()) {
-          throw new Error("WhatsApp connection is unavailable.");
+        if (source.bytes > MAX_SOURCE_BYTES) {
+          throw new Error("Movie exceeds the 4 GB limit.");
         }
 
-        stage = `WhatsApp delivery ${file.quality}`;
+        if (source.bytes <= SINGLE_FILE_LIMIT) {
+          stage = `WhatsApp delivery ${file.quality}`;
 
-        deliveryStarted = true;
+          deliveryStarted = true;
 
-        await sendMovieDocument(
-          task.recipient_jid,
-          uploaded.signedUrl,
-          safeFileName(file.fileName, file.quality),
-          file.quality
-        );
+          await processSingleFile(
+            task,
+            file,
+            source
+          );
+        } else {
+          stage = `FFmpeg processing ${file.quality}`;
+
+          const probe = await probeMovie(source.signedUrl);
+
+          void probe;
+
+          stage = `WhatsApp split delivery ${file.quality}`;
+
+          deliveryStarted = true;
+
+          await processSplitFile(
+            task,
+            file,
+            source
+          );
+        }
       } finally {
-        await deleteBucketObject(uploaded.key);
+        await deleteBucketObject(source.key);
       }
     }
 
