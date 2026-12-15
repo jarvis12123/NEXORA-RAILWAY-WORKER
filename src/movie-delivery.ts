@@ -22,6 +22,7 @@ type ResolvedFile = {
 type JsonRecord = Record<string, unknown>;
 
 const POLL_INTERVAL_MS = 5_000;
+const LEASE_RENEW_INTERVAL_MS = 60_000;
 const MAX_FILE_BYTES = 60 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const RESOLVE_TIMEOUT_MS = 45_000;
@@ -66,7 +67,8 @@ function validDirectUrl(value: string): boolean {
 
 async function updateTask(
   task: DeliveryTask,
-  status: "sending" | "sent"
+  status: "sending" | "sent" | "failed",
+  errorMessage: string | null = null
 ): Promise<boolean> {
   const { data, error } = await supabase.rpc(
     "update_jarvis_movie_delivery_task",
@@ -74,16 +76,30 @@ async function updateTask(
       p_task_id: task.task_id,
       p_worker_id: config.workerInstanceId,
       p_status: status,
-      p_error: null
+      p_error: errorMessage
     }
   );
 
   if (error) {
-    console.error("Movie task status update failed.");
+    console.error("Movie task RPC update failed.", {
+      taskId: task.task_id,
+      status,
+      code: error.code
+    });
+
     return false;
   }
 
-  return data === true;
+  if (data !== true) {
+    console.error("Movie task RPC did not update the task.", {
+      taskId: task.task_id,
+      status
+    });
+
+    return false;
+  }
+
+  return true;
 }
 
 async function claimTask(): Promise<DeliveryTask | null> {
@@ -96,7 +112,9 @@ async function claimTask(): Promise<DeliveryTask | null> {
 
   if (error || !data) {
     if (error) {
-      console.error("Movie queue claim failed.");
+      console.error("Movie queue claim failed.", {
+        code: error.code
+      });
     }
 
     return null;
@@ -254,7 +272,6 @@ async function downloadMovie(url: string): Promise<Buffer> {
   }
 
   const reader = responseBody.getReader();
-
   const chunks: Uint8Array[] = [];
   let total = 0;
 
@@ -262,15 +279,11 @@ async function downloadMovie(url: string): Promise<Buffer> {
     while (true) {
       const result = await reader.read();
 
-      if (result.done) {
-        break;
-      }
+      if (result.done) break;
 
       const value = result.value;
 
-      if (!value) {
-        continue;
-      }
+      if (!value) continue;
 
       total += value.byteLength;
 
@@ -322,44 +335,24 @@ async function failTask(
     ? `Delivery interrupted during ${stage}. Some files may already have been sent. Automatic retry disabled to avoid duplicates.`
     : `Delivery failed during ${stage}.`;
 
-  const retryDelay = Math.min(
-    5 * 60_000,
-    30_000 * Math.max(1, task.attempt_count)
+  const updated = await updateTask(
+    task,
+    "failed",
+    message
   );
 
-  const now = new Date().toISOString();
-
-  const { error } = await supabase
-    .from("jarvis_movie_delivery_tasks")
-    .update({
-      status: "failed",
-      error_message: message,
-      completed_at: now,
-      lease_expires_at: null,
-      updated_at: now,
-      attempt_count: deliveryStarted
-        ? task.max_attempts
-        : task.attempt_count,
-      next_retry_at: deliveryStarted
-        ? null
-        : new Date(Date.now() + retryDelay).toISOString()
-    })
-    .eq("task_id", task.task_id)
-    .eq("worker_instance_id", config.workerInstanceId)
-    .in("status", ["processing", "sending"]);
-
-  if (error) {
-    console.error("Could not update failed task status.");
+  if (!updated) {
+    console.error("Could not mark movie task as failed.", {
+      taskId: task.task_id,
+      stage
+    });
   }
 
-  console.error(
-    "Movie delivery failed.",
-    JSON.stringify({
-      taskId: task.task_id,
-      stage,
-      deliveryStarted
-    })
-  );
+  console.error("Movie delivery failed.", {
+    taskId: task.task_id,
+    stage,
+    deliveryStarted
+  });
 }
 
 async function processTask(
@@ -385,9 +378,11 @@ async function processTask(
 
     leaseTimer = setInterval(() => {
       void updateTask(task, "sending").catch(() => {
-        console.error("Movie task lease renewal failed.");
+        console.error("Movie task lease renewal failed.", {
+          taskId: task.task_id
+        });
       });
-    }, 60_000);
+    }, LEASE_RENEW_INTERVAL_MS);
 
     leaseTimer.unref();
 
@@ -430,10 +425,9 @@ async function processTask(
       throw new Error("Could not confirm task completion.");
     }
 
-    console.log(
-      "Movie delivery completed.",
-      task.task_id
-    );
+    console.log("Movie delivery completed.", {
+      taskId: task.task_id
+    });
   } catch {
     await failTask(
       task,
