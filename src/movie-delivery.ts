@@ -53,7 +53,7 @@ const TWO_PART_LIMIT = 3_000_000_000;
 const MAX_SOURCE_BYTES = 4_000_000_000;
 
 const TARGET_PART_BYTES = 1_750_000_000;
-const MAX_PART_BYTES = 1_900_000_000;
+const MAX_PART_BYTES = 1_800_000_000;
 
 const DOWNLOAD_TIMEOUT_MS = 45 * 60 * 1000;
 const PROCESS_TIMEOUT_MS = 45 * 60 * 1000;
@@ -697,7 +697,7 @@ async function renderSegment(
 }
 
 /**
- * If a segment exceeds 1.9 GB, divide its time range again.
+ * If a segment exceeds 1.8 GB, divide its time range again.
  * The maximum recursion depth prevents unlimited processing.
  */
 async function renderSegmentSafely(
@@ -882,7 +882,7 @@ async function processSplitFile(
       }
 
       if (part.bytes > MAX_PART_BYTES) {
-        throw new Error("Movie part exceeds the 1.9 GB limit.");
+        throw new Error("Movie part exceeds the 1.8 GB limit.");
       }
 
       if (!(await updateTask(task, "sending"))) {

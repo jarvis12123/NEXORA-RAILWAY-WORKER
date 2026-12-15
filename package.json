@@ -1,4 +1,3 @@
-
 {
   "name": "nexora-railway-worker",
   "version": "1.0.0",
@@ -24,5 +23,10 @@
     "@types/node": "^22.15.30",
     "tsx": "^4.20.6",
     "typescript": "5.7.3"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@7.2.2": true,
+    "esbuild@0.28.2": true,
+    "protobufjs@7.6.6": true
   }
 }
