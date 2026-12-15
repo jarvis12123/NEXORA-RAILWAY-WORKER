@@ -245,15 +245,21 @@ async function sendSelfConfirmation(
       );
     }
   } catch {
-    await supabase
-      .from("jarvis_pairing_notifications")
-      .update({
-        status: "failed",
-        error_message: "Confirmation delivery failed."
-      })
-      .eq("pairing_id", current.pairingId)
-      .then(() => undefined)
-      .catch(() => undefined);
+    try {
+      const { error } = await supabase
+        .from("jarvis_pairing_notifications")
+        .update({
+          status: "failed",
+          error_message: "Confirmation delivery failed."
+        })
+        .eq("pairing_id", current.pairingId);
+
+      if (error) {
+        console.error("Could not update notification status.");
+      }
+    } catch {
+      console.error("Could not update notification status.");
+    }
 
     console.error("Self-confirmation delivery failed.");
   }
@@ -380,10 +386,8 @@ async function connectSocket(
           !current.wasConnected
         ) {
           if (method === "qr" && pairingId) {
-            /**
-             * Start the timeout only once, at the first QR event.
-             * QR refreshes never reset this timer.
-             */
+            // Start timeout once, on the first QR event.
+            // QR refreshes never reset this timer.
             if (!current.qrTimeoutStarted) {
               current.qrTimeoutStarted = true;
 
@@ -403,10 +407,7 @@ async function connectSocket(
               error_message: null
             });
 
-            /**
-             * Protect against a database update completing
-             * after the QR has already expired.
-             */
+            // Ensure a late DB update cannot restore an expired QR.
             if (current.manualStop || active !== current) {
               if (current.manualStop) {
                 await updatePairing(pairingId, {
@@ -576,7 +577,7 @@ async function connectSocket(
       });
     });
 
-    // Keep existing Pair Code expiry behavior unchanged.
+    // Existing Pair Code expiry behavior remains unchanged.
     if (
       method === "code" &&
       pairingId &&
