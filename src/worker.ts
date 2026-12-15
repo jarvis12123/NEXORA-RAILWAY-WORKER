@@ -196,7 +196,6 @@ async function sendSelfConfirmation(
     });
 
   if (claimError) {
-    // A duplicate pairing_id means this confirmation was already claimed.
     console.error(
       "Self-confirmation was already claimed or could not be claimed."
     );
@@ -204,7 +203,6 @@ async function sendSelfConfirmation(
   }
 
   try {
-    // Measure a real Supabase round trip.
     const startedAt = performance.now();
 
     const { error: pingError } = await supabase
@@ -264,6 +262,51 @@ async function sendSelfConfirmation(
 
     console.error("Self-confirmation delivery failed.");
   }
+}
+
+/**
+ * Stop only the currently pending QR pairing.
+ * Never delete saved authentication data.
+ */
+function expireQrPairing(
+  current: ActiveSocket,
+  pairingId: string
+): void {
+  if (
+    active !== current ||
+    current.wasConnected ||
+    current.manualStop
+  ) {
+    return;
+  }
+
+  current.manualStop = true;
+
+  clearExpiryTimer();
+  clearReconnectTimer();
+
+  current.socket.end(
+    new Error("QR pairing expired after 30 seconds.")
+  );
+
+  if (active === current) {
+    active = null;
+  }
+
+  void updatePairing(pairingId, {
+    status: "failed",
+    error_message:
+      "QR code expired after 30 seconds. Please generate a new QR code.",
+    qr_data: null,
+    pairing_code: null
+  });
+
+  void updateSession({
+    status: "disconnected"
+  });
+
+  activeMode = "maintenance";
+  void updateControl();
 }
 
 async function connectSocket(
@@ -346,6 +389,15 @@ async function connectSocket(
               pairing_code: null,
               error_message: null
             });
+
+            // Start the 30-second timeout when the QR is generated.
+            clearExpiryTimer();
+
+            expiryTimer = setTimeout(() => {
+              expireQrPairing(current, pairingId);
+            }, 30_000);
+
+            expiryTimer.unref();
           }
 
           if (
@@ -388,7 +440,6 @@ async function connectSocket(
 
           clearExpiryTimer();
 
-          // Persist the latest credentials before confirmation.
           await saveCreds();
 
           const accountJid =
@@ -503,7 +554,12 @@ async function connectSocket(
       });
     });
 
-    if (pairingId && expiresAt !== null) {
+    // Keep the existing Pair Code expiry behavior.
+    if (
+      method === "code" &&
+      pairingId &&
+      expiresAt !== null
+    ) {
       const remaining = expiresAt - Date.now();
 
       if (remaining <= 0) {
