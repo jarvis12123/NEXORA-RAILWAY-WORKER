@@ -266,6 +266,52 @@ async function sendSelfConfirmation(
 }
 
 /**
+ * Incoming WhatsApp message listener.
+ * Does not log message text or sender identifiers.
+ */
+function registerMessageListener(
+  current: ActiveSocket
+): void {
+  current.socket.ev.on("messages.upsert", ({ messages, type }) => {
+    if (
+      type !== "notify" ||
+      active !== current ||
+      current.manualStop ||
+      !current.wasConnected
+    ) {
+      return;
+    }
+
+    for (const message of messages) {
+      if (message.key.fromMe) {
+        continue;
+      }
+
+      const remoteJid = message.key.remoteJid;
+
+      if (!remoteJid || remoteJid === "status@broadcast") {
+        continue;
+      }
+
+      const isGroup = remoteJid.endsWith("@g.us");
+
+      const hasContent = Boolean(message.message);
+
+      console.log(
+        "Incoming WhatsApp message received.",
+        JSON.stringify({
+          chatType: isGroup ? "group" : "private",
+          hasContent,
+          timestamp: message.messageTimestamp
+            ? Number(message.messageTimestamp)
+            : null
+        })
+      );
+    }
+  });
+}
+
+/**
  * Stop only the pending QR pairing.
  * Saved authentication credentials are never deleted here.
  */
@@ -377,6 +423,9 @@ async function connectSocket(
         console.error("Could not persist updated authentication.");
       });
     });
+
+    // Register incoming message listener once per socket.
+    registerMessageListener(current);
 
     socket.ev.on("connection.update", (update) => {
       void (async () => {
@@ -493,6 +542,8 @@ async function connectSocket(
             current,
             accountJid
           );
+
+          console.log("WhatsApp connection is ready.");
         }
 
         if (update.connection === "close") {
