@@ -294,7 +294,6 @@ function registerMessageListener(
       }
 
       const isGroup = remoteJid.endsWith("@g.us");
-
       const hasContent = Boolean(message.message);
 
       console.log(
@@ -424,7 +423,6 @@ async function connectSocket(
       });
     });
 
-    // Register incoming message listener once per socket.
     registerMessageListener(current);
 
     socket.ev.on("connection.update", (update) => {
@@ -435,8 +433,6 @@ async function connectSocket(
           !current.wasConnected
         ) {
           if (method === "qr" && pairingId) {
-            // Start timeout once, on the first QR event.
-            // QR refreshes never reset this timer.
             if (!current.qrTimeoutStarted) {
               current.qrTimeoutStarted = true;
 
@@ -456,7 +452,6 @@ async function connectSocket(
               error_message: null
             });
 
-            // Ensure a late DB update cannot restore an expired QR.
             if (current.manualStop || active !== current) {
               if (current.manualStop) {
                 await updatePairing(pairingId, {
@@ -628,7 +623,6 @@ async function connectSocket(
       });
     });
 
-    // Existing Pair Code expiry behavior remains unchanged.
     if (
       method === "code" &&
       pairingId &&
@@ -824,9 +818,13 @@ export function isWhatsAppReady(): boolean {
   );
 }
 
+/**
+ * Send a movie document using a temporary private HTTPS URL.
+ * The URL must belong to the configured Railway Bucket endpoint.
+ */
 export async function sendMovieDocument(
   recipientJid: string,
-  buffer: Buffer,
+  fileUrl: string,
   fileName: string,
   quality: string
 ): Promise<void> {
@@ -840,10 +838,54 @@ export async function sendMovieDocument(
     throw new Error("WhatsApp is not connected.");
   }
 
+  if (
+    !recipientJid.endsWith("@s.whatsapp.net") &&
+    !recipientJid.endsWith("@g.us")
+  ) {
+    throw new Error("Invalid WhatsApp recipient.");
+  }
+
+  let parsedUrl: URL;
+  let endpoint: URL;
+
+  try {
+    parsedUrl = new URL(fileUrl);
+    endpoint = new URL(config.awsEndpoint);
+  } catch {
+    throw new Error("Invalid movie file URL.");
+  }
+
+  const allowedHosts = new Set([
+    endpoint.hostname.toLowerCase(),
+    `${config.awsBucketName}.${endpoint.hostname}`.toLowerCase()
+  ]);
+
+  if (
+    parsedUrl.protocol !== "https:" ||
+    parsedUrl.username ||
+    parsedUrl.password ||
+    parsedUrl.port ||
+    !allowedHosts.has(parsedUrl.hostname.toLowerCase())
+  ) {
+    throw new Error("Untrusted movie file URL.");
+  }
+
+  const safeName = fileName
+    .replace(/[\\/]/g, "_")
+    .replace(/[^\p{L}\p{N}._ -]/gu, "")
+    .trim()
+    .slice(0, 180);
+
+  if (!safeName) {
+    throw new Error("Invalid movie file name.");
+  }
+
   await current.socket.sendMessage(recipientJid, {
-    document: buffer,
+    document: {
+      url: parsedUrl.toString()
+    },
     mimetype: "video/mp4",
-    fileName,
+    fileName: safeName,
     caption: [
       "J.A.R.V.I.S. MOVIE CENTER",
       "",
