@@ -1,4 +1,18 @@
 
+import { randomUUID } from "node:crypto";
+import { Readable, Transform } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+
+import {
+  DeleteObjectCommand,
+  S3Client
+} from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
+import {
+  GetObjectCommand
+} from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
 import { config } from "./config.js";
 import { supabase } from "./supabase.js";
 import {
@@ -21,11 +35,28 @@ type ResolvedFile = {
 
 type JsonRecord = Record<string, unknown>;
 
+type UploadedMovie = {
+  key: string;
+  signedUrl: string;
+};
+
 const POLL_INTERVAL_MS = 5_000;
 const LEASE_RENEW_INTERVAL_MS = 60_000;
-const MAX_FILE_BYTES = 60 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT_MS = 120_000;
+const MAX_FILE_BYTES = Math.floor(1.99 * 1024 * 1024 * 1024);
+const DOWNLOAD_TIMEOUT_MS = 45 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 45_000;
+const SIGNED_URL_TTL_SECONDS = 15 * 60;
+const MULTIPART_PART_SIZE = 16 * 1024 * 1024;
+
+const s3 = new S3Client({
+  endpoint: config.awsEndpoint,
+  region: config.awsRegion,
+  forcePathStyle: false,
+  credentials: {
+    accessKeyId: config.awsAccessKeyId,
+    secretAccessKey: config.awsSecretAccessKey
+  }
+});
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInProgress = false;
@@ -227,84 +258,6 @@ async function resolveFiles(
   return files;
 }
 
-async function downloadMovie(url: string): Promise<Buffer> {
-  if (!validDirectUrl(url)) {
-    throw new Error("Untrusted download URL.");
-  }
-
-  const response = await fetch(url, {
-    cache: "no-store",
-    redirect: "error",
-    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
-  });
-
-  const responseBody = response.body;
-
-  if (!response.ok || !responseBody) {
-    throw new Error("Movie download failed.");
-  }
-
-  const contentLength = Number(
-    response.headers.get("content-length") || 0
-  );
-
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > MAX_FILE_BYTES
-  ) {
-    throw new Error("Movie file exceeds the 60 MB limit.");
-  }
-
-  const contentType = (
-    response.headers.get("content-type") || ""
-  )
-    .split(";")[0]
-    ?.trim()
-    .toLowerCase() ?? "";
-
-  if (
-    contentType &&
-    contentType !== "video/mp4" &&
-    contentType !== "application/octet-stream" &&
-    contentType !== "binary/octet-stream"
-  ) {
-    throw new Error("Unsupported file type.");
-  }
-
-  const reader = responseBody.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const result = await reader.read();
-
-      if (result.done) break;
-
-      const value = result.value;
-
-      if (!value) continue;
-
-      total += value.byteLength;
-
-      if (total > MAX_FILE_BYTES) {
-        await reader.cancel();
-        throw new Error("Movie file exceeds the 60 MB limit.");
-      }
-
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (total === 0) {
-    throw new Error("Downloaded file is empty.");
-  }
-
-  return Buffer.concat(chunks, total);
-}
-
 function safeFileName(
   value: string,
   quality: string
@@ -324,6 +277,156 @@ function safeFileName(
   }
 
   return name;
+}
+
+async function deleteBucketObject(key: string): Promise<void> {
+  try {
+    await s3.send(
+      new DeleteObjectCommand({
+        Bucket: config.awsBucketName,
+        Key: key
+      })
+    );
+  } catch {
+    console.error("Temporary movie cleanup failed.");
+  }
+}
+
+/**
+ * Downloads the provider file as a stream and uploads it
+ * to the private Railway Bucket using multipart upload.
+ *
+ * The file is not accumulated into a Node.js Buffer.
+ */
+async function uploadMovieToBucket(
+  url: string,
+  taskId: string
+): Promise<UploadedMovie> {
+  if (!validDirectUrl(url)) {
+    throw new Error("Untrusted movie download URL.");
+  }
+
+  const response = await fetch(url, {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error("Movie download failed.");
+  }
+
+  const contentType = (
+    response.headers.get("content-type") || ""
+  )
+    .split(";")[0]
+    ?.trim()
+    .toLowerCase() ?? "";
+
+  if (
+    contentType &&
+    contentType !== "video/mp4" &&
+    contentType !== "application/octet-stream" &&
+    contentType !== "binary/octet-stream"
+  ) {
+    await response.body.cancel().catch(() => undefined);
+    throw new Error("Unsupported movie file type.");
+  }
+
+  const rawLength = response.headers.get("content-length");
+  const contentLength = rawLength ? Number(rawLength) : 0;
+
+  if (
+    rawLength &&
+    (!Number.isSafeInteger(contentLength) ||
+      contentLength <= 0 ||
+      contentLength > MAX_FILE_BYTES)
+  ) {
+    await response.body.cancel().catch(() => undefined);
+    throw new Error("Movie file exceeds the 1.99 GiB limit.");
+  }
+
+  const key = `movie-temp/${taskId}/${randomUUID()}.mp4`;
+
+  let totalBytes = 0;
+  let uploaded = false;
+
+  const sizeGuard = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      totalBytes += chunk.length;
+
+      if (totalBytes > MAX_FILE_BYTES) {
+        callback(
+          new Error("Movie file exceeds the 1.99 GiB limit.")
+        );
+        return;
+      }
+
+      callback(null, chunk);
+    }
+  });
+
+  const source = Readable.fromWeb(
+    response.body as unknown as NodeReadableStream<Uint8Array>
+  );
+
+  source.on("error", (error) => {
+    sizeGuard.destroy(error);
+  });
+
+  source.pipe(sizeGuard);
+
+  try {
+    const upload = new Upload({
+      client: s3,
+      params: {
+        Bucket: config.awsBucketName,
+        Key: key,
+        Body: sizeGuard,
+        ContentType: "video/mp4",
+        CacheControl: "private, no-store",
+        ...(contentLength > 0
+          ? { ContentLength: contentLength }
+          : {})
+      },
+      queueSize: 2,
+      partSize: MULTIPART_PART_SIZE,
+      leavePartsOnError: false
+    });
+
+    await upload.done();
+
+    uploaded = true;
+
+    if (totalBytes <= 0) {
+      throw new Error("Downloaded movie file is empty.");
+    }
+
+    const command = new GetObjectCommand({
+      Bucket: config.awsBucketName,
+      Key: key,
+      ResponseContentType: "video/mp4",
+      ResponseContentDisposition: "attachment"
+    });
+
+    const signedUrl = await getSignedUrl(s3, command, {
+      expiresIn: SIGNED_URL_TTL_SECONDS
+    });
+
+    return {
+      key,
+      signedUrl
+    };
+  } catch (error) {
+    source.destroy();
+    sizeGuard.destroy();
+
+    if (uploaded) {
+      await deleteBucketObject(key);
+    }
+
+    throw error;
+  }
 }
 
 async function failTask(
@@ -401,21 +504,28 @@ async function processTask(
 
       stage = `download ${file.quality}`;
 
-      const buffer = await downloadMovie(file.directUrl);
-
-      stage = `WhatsApp delivery ${file.quality}`;
-
-      deliveryStarted = true;
+      const uploaded = await uploadMovieToBucket(
+        file.directUrl,
+        task.task_id
+      );
 
       try {
+        if (!isWhatsAppReady()) {
+          throw new Error("WhatsApp connection is unavailable.");
+        }
+
+        stage = `WhatsApp delivery ${file.quality}`;
+
+        deliveryStarted = true;
+
         await sendMovieDocument(
           task.recipient_jid,
-          buffer,
+          uploaded.signedUrl,
           safeFileName(file.fileName, file.quality),
           file.quality
         );
       } finally {
-        buffer.fill(0);
+        await deleteBucketObject(uploaded.key);
       }
     }
 
