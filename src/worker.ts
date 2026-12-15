@@ -22,6 +22,7 @@ type ActiveSocket = {
   manualStop: boolean;
   pairingCodeRequested: boolean;
   confirmationSent: boolean;
+  qrTimeoutStarted: boolean;
 };
 
 let active: ActiveSocket | null = null;
@@ -139,10 +140,6 @@ async function markFailed(
   await updateControl().catch(() => undefined);
 }
 
-/**
- * Only accept the linked account's own individual WhatsApp JID.
- * Never send to groups, broadcasts, or @lid addresses.
- */
 function getVerifiedSelfJid(
   accountJid: string | null
 ): string | null {
@@ -161,10 +158,6 @@ function getVerifiedSelfJid(
   return `${localPart}@s.whatsapp.net`;
 }
 
-/**
- * Claims the pairing ID before sending.
- * The database primary key prevents duplicate confirmations.
- */
 async function sendSelfConfirmation(
   current: ActiveSocket,
   accountJid: string | null
@@ -258,15 +251,17 @@ async function sendSelfConfirmation(
         status: "failed",
         error_message: "Confirmation delivery failed."
       })
-      .eq("pairing_id", current.pairingId);
+      .eq("pairing_id", current.pairingId)
+      .then(() => undefined)
+      .catch(() => undefined);
 
     console.error("Self-confirmation delivery failed.");
   }
 }
 
 /**
- * Stop only the currently pending QR pairing.
- * Never delete saved authentication data.
+ * Stop only the pending QR pairing.
+ * Saved authentication credentials are never deleted here.
  */
 function expireQrPairing(
   current: ActiveSocket,
@@ -286,7 +281,7 @@ function expireQrPairing(
   clearReconnectTimer();
 
   current.socket.end(
-    new Error("QR pairing expired after 30 seconds.")
+    new Error("QR pairing expired after 20 seconds.")
   );
 
   if (active === current) {
@@ -296,17 +291,18 @@ function expireQrPairing(
   void updatePairing(pairingId, {
     status: "failed",
     error_message:
-      "QR code expired after 30 seconds. Please generate a new QR code.",
+      "QR code expired after 20 seconds. Please generate a new QR code.",
     qr_data: null,
     pairing_code: null
-  });
+  }).catch(() => undefined);
 
   void updateSession({
     status: "disconnected"
-  });
+  }).catch(() => undefined);
 
   activeMode = "maintenance";
-  void updateControl();
+
+  void updateControl().catch(() => undefined);
 }
 
 async function connectSocket(
@@ -364,7 +360,8 @@ async function connectSocket(
       wasConnected: false,
       manualStop: false,
       pairingCodeRequested: false,
-      confirmationSent: false
+      confirmationSent: false,
+      qrTimeoutStarted: false
     };
 
     active = current;
@@ -383,6 +380,22 @@ async function connectSocket(
           !current.wasConnected
         ) {
           if (method === "qr" && pairingId) {
+            /**
+             * Start the timeout only once, at the first QR event.
+             * QR refreshes never reset this timer.
+             */
+            if (!current.qrTimeoutStarted) {
+              current.qrTimeoutStarted = true;
+
+              clearExpiryTimer();
+
+              expiryTimer = setTimeout(() => {
+                expireQrPairing(current, pairingId);
+              }, 20_000);
+
+              expiryTimer.unref();
+            }
+
             await updatePairing(pairingId, {
               status: "qr",
               qr_data: update.qr,
@@ -390,14 +403,23 @@ async function connectSocket(
               error_message: null
             });
 
-            // Start the 30-second timeout when the QR is generated.
-            clearExpiryTimer();
+            /**
+             * Protect against a database update completing
+             * after the QR has already expired.
+             */
+            if (current.manualStop || active !== current) {
+              if (current.manualStop) {
+                await updatePairing(pairingId, {
+                  status: "failed",
+                  error_message:
+                    "QR code expired after 20 seconds. Please generate a new QR code.",
+                  qr_data: null,
+                  pairing_code: null
+                }).catch(() => undefined);
+              }
 
-            expiryTimer = setTimeout(() => {
-              expireQrPairing(current, pairingId);
-            }, 30_000);
-
-            expiryTimer.unref();
+              return;
+            }
           }
 
           if (
@@ -542,8 +564,8 @@ async function connectSocket(
               true
             ).catch(() => {
               activeMode = "maintenance";
-              void updateSession({ status: "error" });
-              void updateControl();
+              void updateSession({ status: "error" }).catch(() => undefined);
+              void updateControl().catch(() => undefined);
             });
           }, delay);
 
@@ -554,7 +576,7 @@ async function connectSocket(
       });
     });
 
-    // Keep the existing Pair Code expiry behavior.
+    // Keep existing Pair Code expiry behavior unchanged.
     if (
       method === "code" &&
       pairingId &&
@@ -602,12 +624,15 @@ async function connectSocket(
           error_message: "Pairing request expired.",
           qr_data: null,
           pairing_code: null
-        });
+        }).catch(() => undefined);
 
-        void updateSession({ status: "disconnected" });
+        void updateSession({
+          status: "disconnected"
+        }).catch(() => undefined);
 
         activeMode = "maintenance";
-        void updateControl();
+
+        void updateControl().catch(() => undefined);
       }, remaining);
 
       expiryTimer.unref();
