@@ -1,3 +1,4 @@
+
 import { supabase } from "./supabase.js";
 import { decrypt } from "./crypto.js";
 
@@ -26,13 +27,34 @@ function isUuid(value: unknown): value is string {
   );
 }
 
-function validateSessionId(value: unknown): value is string {
+function validateSessionId(
+  value: unknown
+): value is string {
   return (
     typeof value === "string" &&
     value.length >= 8 &&
     value.length <= 128 &&
     /^[a-zA-Z0-9_-]+$/.test(value)
   );
+}
+
+async function setPairingFailed(
+  botId: string,
+  pairingId: string,
+  message: string
+): Promise<void> {
+  await supabase
+    .from("jarvis_bot_pairing_requests")
+    .update({
+      status: "failed",
+      qr_data: null,
+      pairing_code: null,
+      error_message: message,
+      updated_at: new Date().toISOString()
+    })
+    .eq("bot_id", botId)
+    .eq("pairing_id", pairingId)
+    .eq("status", "starting");
 }
 
 export async function startPairingRequest(
@@ -46,14 +68,16 @@ export async function startPairingRequest(
     !isUuid(pairingId) ||
     !validateSessionId(sessionId)
   ) {
-    throw new Error("Invalid bot, session, or pairing identifier.");
+    throw new Error(
+      "Invalid bot, session, or pairing identifier."
+    );
   }
 
   if (method !== "qr" && method !== "code") {
     throw new Error("Invalid pairing method.");
   }
 
-  // Verify the Bot instance exists.
+  // Verify Bot instance.
   const { data: bot, error: botError } = await supabase
     .from("jarvis_bot_instances")
     .select("id,uid,status")
@@ -64,19 +88,41 @@ export async function startPairingRequest(
     throw new Error("Bot instance was not found.");
   }
 
-  // Verify that the session belongs to this Bot.
-  const { data: session, error: sessionError } = await supabase
-    .from("jarvis_bot_session_state")
-    .select("bot_id,session_id,status")
-    .eq("bot_id", botId)
-    .eq("session_id", sessionId)
-    .maybeSingle();
+  if (
+    bot.status === "stopped" ||
+    bot.status === "error"
+  ) {
+    throw new Error(
+      "This Bot is not available for pairing."
+    );
+  }
+
+  // Verify the requested session belongs to this Bot.
+  const { data: session, error: sessionError } =
+    await supabase
+      .from("jarvis_bot_session_state")
+      .select("bot_id,session_id,status")
+      .eq("bot_id", botId)
+      .eq("session_id", sessionId)
+      .maybeSingle();
 
   if (sessionError || !session) {
     throw new Error("Bot session was not found.");
   }
 
-  // Pairing request must belong to the same Bot.
+  if (session.status === "connected") {
+    throw new Error(
+      "This session is already connected."
+    );
+  }
+
+  if (session.status === "connecting") {
+    throw new Error(
+      "This session already has a pairing operation in progress."
+    );
+  }
+
+  // Read the exact pairing request.
   const { data, error } = await supabase
     .from("jarvis_bot_pairing_requests")
     .select(
@@ -92,28 +138,35 @@ export async function startPairingRequest(
 
   const pairing = data as PairingRequest;
 
-  if (
-    pairing.status !== "queued" &&
-    pairing.status !== "starting"
-  ) {
-    throw new Error("Pairing request is no longer active.");
+  if (pairing.status !== "queued") {
+    throw new Error(
+      "Pairing request is no longer available. Create a new request."
+    );
   }
 
   if (pairing.requested_method !== method) {
-    throw new Error("Pairing method does not match the request.");
+    throw new Error(
+      "Pairing method does not match the request."
+    );
   }
 
   if (!pairing.expires_at) {
-    throw new Error("Pairing expiry is unavailable.");
+    throw new Error(
+      "Pairing expiry is unavailable."
+    );
   }
 
-  const expiresAt = new Date(pairing.expires_at).getTime();
+  const expiresAt = new Date(
+    pairing.expires_at
+  ).getTime();
 
   if (
     !Number.isFinite(expiresAt) ||
     expiresAt <= Date.now()
   ) {
-    throw new Error("Pairing request has expired.");
+    throw new Error(
+      "Pairing request has expired."
+    );
   }
 
   let phone: string | null = null;
@@ -124,7 +177,9 @@ export async function startPairingRequest(
       !pairing.phone_iv ||
       !pairing.phone_auth_tag
     ) {
-      throw new Error("Encrypted phone number is unavailable.");
+      throw new Error(
+        "Encrypted phone number is unavailable."
+      );
     }
 
     phone = decrypt({
@@ -134,31 +189,51 @@ export async function startPairingRequest(
     });
 
     if (!/^[1-9]\d{9,14}$/.test(phone)) {
-      throw new Error("Stored phone number is invalid.");
+      throw new Error(
+        "Stored phone number is invalid."
+      );
     }
   }
 
-  const { error: updateError } = await supabase
-    .from("jarvis_bot_pairing_requests")
-    .update({
-      status: "starting",
-      updated_at: new Date().toISOString()
-    })
-    .eq("pairing_id", pairingId)
-    .eq("bot_id", botId);
+  // Atomic claim: only one request can move queued -> starting.
+  const { data: claimed, error: claimError } =
+    await supabase
+      .from("jarvis_bot_pairing_requests")
+      .update({
+        status: "starting",
+        error_message: null,
+        updated_at: new Date().toISOString()
+      })
+      .eq("bot_id", botId)
+      .eq("pairing_id", pairingId)
+      .eq("status", "queued")
+      .select("pairing_id")
+      .maybeSingle();
 
-  if (updateError) {
-    throw new Error("Could not activate pairing request.");
+  if (claimError || !claimed) {
+    throw new Error(
+      "Pairing request was already claimed or is no longer active."
+    );
   }
 
-  await startSocket(
-    botId,
-    sessionId,
-    pairingId,
-    method,
-    phone,
-    expiresAt
-  );
+  try {
+    await startSocket(
+      botId,
+      sessionId,
+      pairingId,
+      method,
+      phone,
+      expiresAt
+    );
+  } catch (error) {
+    await setPairingFailed(
+      botId,
+      pairingId,
+      "Pairing worker could not start this request."
+    );
+
+    throw error;
+  }
 }
 
 export async function disconnectPairing(
@@ -170,7 +245,9 @@ export async function disconnectPairing(
     !isUuid(botId) ||
     !validateSessionId(sessionId)
   ) {
-    throw new Error("Invalid bot or session identifier.");
+    throw new Error(
+      "Invalid bot or session identifier."
+    );
   }
 
   if (preserveSession !== true) {
@@ -179,46 +256,50 @@ export async function disconnectPairing(
     );
   }
 
-  const { data: session, error: sessionError } = await supabase
-    .from("jarvis_bot_session_state")
-    .select("bot_id,session_id")
-    .eq("bot_id", botId)
-    .eq("session_id", sessionId)
-    .maybeSingle();
+  const { data: session, error: sessionError } =
+    await supabase
+      .from("jarvis_bot_session_state")
+      .select("bot_id,session_id")
+      .eq("bot_id", botId)
+      .eq("session_id", sessionId)
+      .maybeSingle();
 
   if (sessionError || !session) {
     throw new Error("Bot session was not found.");
   }
 
-  await disconnectSocket(botId, sessionId);
+  // Get the exact pairing ID belonging to this socket.
+  const pairingId = await disconnectSocket(
+    botId,
+    sessionId
+  );
 
-  const { data: pairing, error: pairingError } = await supabase
-    .from("jarvis_bot_pairing_requests")
-    .select("pairing_id,status")
-    .eq("bot_id", botId)
-    .in("status", ["queued", "starting", "qr", "code"])
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (pairingError) {
-    throw new Error("Could not read pairing state.");
+  // No active pairing socket means there is no pairing
+  // record to mark disconnected. Saved sessions stay intact.
+  if (!pairingId) {
+    return;
   }
 
-  if (pairing?.pairing_id) {
-    const { error: updateError } = await supabase
-      .from("jarvis_bot_pairing_requests")
-      .update({
-        status: "disconnected",
-        qr_data: null,
-        pairing_code: null,
-        updated_at: new Date().toISOString()
-      })
-      .eq("bot_id", botId)
-      .eq("pairing_id", pairing.pairing_id);
+  const { error: updateError } = await supabase
+    .from("jarvis_bot_pairing_requests")
+    .update({
+      status: "disconnected",
+      qr_data: null,
+      pairing_code: null,
+      updated_at: new Date().toISOString()
+    })
+    .eq("bot_id", botId)
+    .eq("pairing_id", pairingId)
+    .in("status", [
+      "queued",
+      "starting",
+      "qr",
+      "code"
+    ]);
 
-    if (updateError) {
-      throw new Error("Could not update pairing state.");
-    }
+  if (updateError) {
+    throw new Error(
+      "Could not update the pairing state."
+    );
   }
 }
