@@ -1,4 +1,3 @@
-
 import {
   createServer,
   type IncomingMessage,
@@ -226,6 +225,7 @@ async function handleRequest(
 
   const pathname = url.pathname;
 
+  // Public health endpoint.
   if (
     method === "GET" &&
     pathname === "/health"
@@ -418,10 +418,10 @@ const server = createServer((req, res) => {
         return;
       }
 
-      // Expected validation / pairing errors.
       const expectedErrors = [
         "Invalid bot, session, or pairing identifier.",
         "Invalid pairing method.",
+        "Invalid pairing identifiers.",
         "Bot instance was not found.",
         "This Bot is not available for pairing.",
         "Bot session was not found.",
@@ -437,7 +437,11 @@ const server = createServer((req, res) => {
         "Pairing request was already claimed or is no longer active.",
         "Invalid bot or session identifier.",
         "Session preservation must be explicitly enabled.",
-        "Pairing startup is still in progress. Please retry."
+        "Pairing startup is still in progress. Please retry.",
+        "A pairing process already exists for this session.",
+        "Worker pairing capacity reached. Please retry later.",
+        "This session already contains registered credentials. Create a fresh session to pair again.",
+        "Worker is shutting down."
       ];
 
       if (
