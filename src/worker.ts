@@ -240,7 +240,7 @@ function getVerifiedSelfJid(
       0,
       -"@s.whatsapp.net".length
     )
-    .split(":")[0];
+    .split(":")[0] ?? "";
 
   if (!/^\d{8,15}$/.test(localPart)) {
     return null;
@@ -363,7 +363,10 @@ async function sendSelfConfirmation(
         "pairing_id",
         current.pairingId
       )
-      .catch(() => undefined);
+      .then(
+        () => undefined,
+        () => undefined
+      );
 
     console.error(
       "Self-confirmation delivery failed."
@@ -1034,9 +1037,6 @@ export async function startSocket(
 
 /**
  * Disconnect one session only.
- *
- * Returns its pairingId so pairing.ts can update
- * the exact matching pairing request.
  */
 export async function disconnectSocket(
   botId: string,
@@ -1193,10 +1193,7 @@ export function isWhatsAppReady(): boolean {
 
 /**
  * Movie Center compatibility.
- *
- * The Pairing Worker closes its temporary socket after
- * credentials are saved. Long-running movie delivery
- * must be handled by the Main Bot.
+ * Long-running movie delivery belongs in Main Bot.
  */
 export async function sendMovieDocument(
   recipientJid: string,
