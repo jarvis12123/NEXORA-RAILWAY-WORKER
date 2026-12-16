@@ -8,6 +8,7 @@ import {
 import { timingSafeEqual } from "node:crypto";
 
 import { config } from "./config.js";
+
 import {
   startPairingRequest,
   disconnectPairing
@@ -46,21 +47,31 @@ function sendJson(
   res.end(JSON.stringify(data));
 }
 
-function isAuthorized(req: IncomingMessage): boolean {
+function isAuthorized(
+  req: IncomingMessage
+): boolean {
   const header = req.headers.authorization;
 
   if (!header?.startsWith("Bearer ")) {
     return false;
   }
 
-  const supplied = Buffer.from(header.slice(7));
-  const expected = Buffer.from(config.workerApiToken);
+  const supplied = Buffer.from(
+    header.slice(7)
+  );
+
+  const expected = Buffer.from(
+    config.workerApiToken
+  );
 
   if (supplied.length !== expected.length) {
     return false;
   }
 
-  return timingSafeEqual(supplied, expected);
+  return timingSafeEqual(
+    supplied,
+    expected
+  );
 }
 
 async function readJsonBody(
@@ -102,14 +113,18 @@ async function readJsonBody(
   return parsed as JsonObject;
 }
 
-function isValidUuid(value: unknown): value is string {
+function isValidUuid(
+  value: unknown
+): value is string {
   return (
     typeof value === "string" &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
   );
 }
 
-function isValidSessionId(value: unknown): value is string {
+function isValidSessionId(
+  value: unknown
+): value is string {
   return (
     typeof value === "string" &&
     value.length >= 8 &&
@@ -139,14 +154,15 @@ async function handleStatusRequest(
 
   const snapshot = healthSnapshot();
 
-  const { data: session, error } = await supabase
-    .from("jarvis_bot_session_state")
-    .select(
-      "bot_id,session_id,status,account_jid,connected_at,last_saved_at,updated_at"
-    )
-    .eq("bot_id", botId)
-    .eq("session_id", sessionId)
-    .maybeSingle();
+  const { data: session, error } =
+    await supabase
+      .from("jarvis_bot_session_state")
+      .select(
+        "bot_id,session_id,status,account_jid,connected_at,last_saved_at,updated_at"
+      )
+      .eq("bot_id", botId)
+      .eq("session_id", sessionId)
+      .maybeSingle();
 
   if (error) {
     console.error(
@@ -179,6 +195,9 @@ async function handleStatusRequest(
       status: snapshot.status,
       active_mode: snapshot.active_mode,
       socket_active: snapshot.socket_active,
+      active_sessions: snapshot.active_sessions,
+      starting_sessions: snapshot.starting_sessions,
+      max_active_sessions: snapshot.max_active_sessions,
       heartbeat_at: snapshot.heartbeat_at
     },
 
@@ -207,12 +226,20 @@ async function handleRequest(
 
   const pathname = url.pathname;
 
-  // Public health endpoint.
-  if (method === "GET" && pathname === "/health") {
+  if (
+    method === "GET" &&
+    pathname === "/health"
+  ) {
+    const snapshot = healthSnapshot();
+
     sendJson(res, 200, {
       success: true,
       service: "NEXORA WhatsApp Worker",
-      status: shuttingDown ? "shutting_down" : "running",
+      status: shuttingDown
+        ? "shutting_down"
+        : "running",
+      active_sessions: snapshot.active_sessions,
+      heartbeat_at: snapshot.heartbeat_at,
       timestamp: new Date().toISOString()
     });
 
@@ -228,7 +255,6 @@ async function handleRequest(
     return;
   }
 
-  // All other endpoints require the Worker API token.
   if (!isAuthorized(req)) {
     sendJson(res, 401, {
       success: false,
@@ -238,7 +264,10 @@ async function handleRequest(
     return;
   }
 
-  if (method === "GET" && pathname === "/status") {
+  if (
+    method === "GET" &&
+    pathname === "/status"
+  ) {
     await handleStatusRequest(res, url);
     return;
   }
@@ -252,7 +281,6 @@ async function handleRequest(
     return;
   }
 
-  // Start a pairing request for a specific Bot and session.
   if (pathname === "/pairing/start") {
     const body = await readJsonBody(req);
 
@@ -310,7 +338,6 @@ async function handleRequest(
     return;
   }
 
-  // Disconnect the pairing socket without deleting saved credentials.
   if (pathname === "/pairing/disconnect") {
     const body = await readJsonBody(req);
 
@@ -349,7 +376,8 @@ async function handleRequest(
 
     sendJson(res, 200, {
       success: true,
-      message: "Pairing socket disconnected. Saved session preserved."
+      message:
+        "Pairing socket disconnected. Saved session preserved."
     });
 
     return;
@@ -362,49 +390,91 @@ async function handleRequest(
 }
 
 const server = createServer((req, res) => {
-  void handleRequest(req, res).catch((error: unknown) => {
-    const message =
-      error instanceof Error ? error.message : "";
+  void handleRequest(req, res).catch(
+    (error: unknown) => {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "";
 
-    if (message === "BODY_TOO_LARGE") {
-      sendJson(res, 413, {
+      if (message === "BODY_TOO_LARGE") {
+        sendJson(res, 413, {
+          success: false,
+          error: "Request body too large."
+        });
+
+        return;
+      }
+
+      if (
+        error instanceof SyntaxError ||
+        message === "INVALID_BODY"
+      ) {
+        sendJson(res, 400, {
+          success: false,
+          error: "Invalid JSON request."
+        });
+
+        return;
+      }
+
+      // Expected validation / pairing errors.
+      const expectedErrors = [
+        "Invalid bot, session, or pairing identifier.",
+        "Invalid pairing method.",
+        "Bot instance was not found.",
+        "This Bot is not available for pairing.",
+        "Bot session was not found.",
+        "This session is already connected.",
+        "This session already has a pairing operation in progress.",
+        "Pairing request was not found.",
+        "Pairing request is no longer available. Create a new request.",
+        "Pairing method does not match the request.",
+        "Pairing expiry is unavailable.",
+        "Pairing request has expired.",
+        "Encrypted phone number is unavailable.",
+        "Stored phone number is invalid.",
+        "Pairing request was already claimed or is no longer active.",
+        "Invalid bot or session identifier.",
+        "Session preservation must be explicitly enabled.",
+        "Pairing startup is still in progress. Please retry."
+      ];
+
+      if (
+        error instanceof Error &&
+        expectedErrors.includes(message)
+      ) {
+        sendJson(res, 409, {
+          success: false,
+          error: message
+        });
+
+        return;
+      }
+
+      console.error(
+        "Request processing failed:",
+        message
+      );
+
+      sendJson(res, 500, {
         success: false,
-        error: "Request body too large."
+        error: "Internal server error."
       });
-
-      return;
     }
-
-    if (
-      error instanceof SyntaxError ||
-      message === "INVALID_BODY"
-    ) {
-      sendJson(res, 400, {
-        success: false,
-        error: "Invalid JSON request."
-      });
-
-      return;
-    }
-
-    console.error(
-      "Request processing failed:",
-      message
-    );
-
-    sendJson(res, 500, {
-      success: false,
-      error: "Internal server error."
-    });
-  });
+  );
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`NEXORA Worker listening on port ${PORT}`);
+  console.log(
+    `NEXORA Worker listening on port ${PORT}`
+  );
 
   void startHeartbeat()
     .then(() => {
-      console.log("Worker heartbeat started.");
+      console.log(
+        "Worker heartbeat started."
+      );
 
       console.log(
         "Pairing-only mode enabled. Saved sessions will not be resumed by this Worker."
@@ -429,17 +499,24 @@ async function gracefulShutdown(
 
   shuttingDown = true;
 
-  console.log(`Received ${signal}. Shutting down...`);
+  console.log(
+    `Received ${signal}. Shutting down...`
+  );
 
-  const closePromise = new Promise<void>((resolve) => {
-    server.close(() => resolve());
-  });
+  const closePromise = new Promise<void>(
+    (resolve) => {
+      server.close(() => resolve());
+    }
+  );
 
   server.closeIdleConnections();
 
   try {
     await shutdownWorker();
-    console.log("Worker shutdown completed.");
+
+    console.log(
+      "Worker shutdown completed."
+    );
   } catch (error) {
     console.error(
       "Worker shutdown failed:",
