@@ -1,7 +1,5 @@
-
 import { supabase } from "./supabase.js";
 import { decrypt } from "./crypto.js";
-
 import {
   startSocket,
   disconnectSocket
@@ -57,6 +55,21 @@ async function setPairingFailed(
     .eq("status", "starting");
 }
 
+async function setSessionErrorIfConnecting(
+  botId: string,
+  sessionId: string
+): Promise<void> {
+  await supabase
+    .from("jarvis_bot_session_state")
+    .update({
+      status: "error",
+      updated_at: new Date().toISOString()
+    })
+    .eq("bot_id", botId)
+    .eq("session_id", sessionId)
+    .eq("status", "connecting");
+}
+
 export async function startPairingRequest(
   botId: string,
   sessionId: string,
@@ -78,11 +91,12 @@ export async function startPairingRequest(
   }
 
   // Verify Bot instance.
-  const { data: bot, error: botError } = await supabase
-    .from("jarvis_bot_instances")
-    .select("id,uid,status")
-    .eq("id", botId)
-    .maybeSingle();
+  const { data: bot, error: botError } =
+    await supabase
+      .from("jarvis_bot_instances")
+      .select("id,uid,status")
+      .eq("id", botId)
+      .maybeSingle();
 
   if (botError || !bot) {
     throw new Error("Bot instance was not found.");
@@ -97,7 +111,7 @@ export async function startPairingRequest(
     );
   }
 
-  // Verify the requested session belongs to this Bot.
+  // Verify session ownership.
   const { data: session, error: sessionError } =
     await supabase
       .from("jarvis_bot_session_state")
@@ -122,7 +136,7 @@ export async function startPairingRequest(
     );
   }
 
-  // Read the exact pairing request.
+  // Read exact pairing request.
   const { data, error } = await supabase
     .from("jarvis_bot_pairing_requests")
     .select(
@@ -133,7 +147,9 @@ export async function startPairingRequest(
     .maybeSingle();
 
   if (error || !data) {
-    throw new Error("Pairing request was not found.");
+    throw new Error(
+      "Pairing request was not found."
+    );
   }
 
   const pairing = data as PairingRequest;
@@ -195,7 +211,7 @@ export async function startPairingRequest(
     }
   }
 
-  // Atomic claim: only one request can move queued -> starting.
+  // Atomically claim queued -> starting.
   const { data: claimed, error: claimError } =
     await supabase
       .from("jarvis_bot_pairing_requests")
@@ -230,6 +246,14 @@ export async function startPairingRequest(
       botId,
       pairingId,
       "Pairing worker could not start this request."
+    );
+
+    // Only mark a session that actually entered
+    // the connecting state. Do not overwrite
+    // an existing registered session.
+    await setSessionErrorIfConnecting(
+      botId,
+      sessionId
     );
 
     throw error;
@@ -268,14 +292,14 @@ export async function disconnectPairing(
     throw new Error("Bot session was not found.");
   }
 
-  // Get the exact pairing ID belonging to this socket.
   const pairingId = await disconnectSocket(
     botId,
     sessionId
   );
 
-  // No active pairing socket means there is no pairing
-  // record to mark disconnected. Saved sessions stay intact.
+  // No active pairing socket means there is
+  // no active pairing request to disconnect.
+  // Saved session data remains untouched.
   if (!pairingId) {
     return;
   }
