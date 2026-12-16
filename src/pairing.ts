@@ -49,11 +49,79 @@ function validatePhone(value: string): boolean {
   return /^[1-9]\d{9,14}$/.test(value);
 }
 
+function isPairingRequest(
+  value: unknown
+): value is PairingRequest {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  if (
+    !("pairing_id" in value) ||
+    !("bot_id" in value) ||
+    !("status" in value) ||
+    !("requested_method" in value) ||
+    !("expires_at" in value) ||
+    !("phone_ciphertext" in value) ||
+    !("phone_iv" in value) ||
+    !("phone_auth_tag" in value)
+  ) {
+    return false;
+  }
+
+  return (
+    typeof value.pairing_id === "string" &&
+    typeof value.bot_id === "string" &&
+    typeof value.status === "string" &&
+    (
+      value.requested_method === "qr" ||
+      value.requested_method === "code"
+    ) &&
+    (
+      typeof value.expires_at === "string" ||
+      value.expires_at === null
+    ) &&
+    (
+      typeof value.phone_ciphertext === "string" ||
+      value.phone_ciphertext === null
+    ) &&
+    (
+      typeof value.phone_iv === "string" ||
+      value.phone_iv === null
+    ) &&
+    (
+      typeof value.phone_auth_tag === "string" ||
+      value.phone_auth_tag === null
+    )
+  );
+}
+
+function isBotSession(
+  value: unknown
+): value is BotSession {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  if (
+    !("bot_id" in value) ||
+    !("session_id" in value) ||
+    !("status" in value)
+  ) {
+    return false;
+  }
+
+  return (
+    typeof value.bot_id === "string" &&
+    typeof value.session_id === "string" &&
+    typeof value.status === "string"
+  );
+}
+
 /**
  * Mark only the selected pairing request as failed.
  *
- * Do not modify the shared session status here.
- * The Worker owns the session lifecycle.
+ * The shared session status is intentionally untouched.
  */
 async function setPairingFailed(
   botId: string,
@@ -90,8 +158,6 @@ async function setPairingFailed(
  *
  * The Pair Website creates the Bot, session and queued
  * pairing request before calling this function.
- *
- * The Railway Worker controls the actual socket lifecycle.
  */
 export async function startPairingRequest(
   botId: string,
@@ -99,9 +165,7 @@ export async function startPairingRequest(
   pairingId: string,
   method: PairMethod
 ): Promise<void> {
-  // --------------------------------------------------
   // 1. Validate identifiers
-  // --------------------------------------------------
 
   if (
     !isUuid(botId) ||
@@ -113,18 +177,11 @@ export async function startPairingRequest(
     );
   }
 
-  if (
-    method !== "qr" &&
-    method !== "code"
-  ) {
-    throw new Error(
-      "Invalid pairing method."
-    );
+  if (method !== "qr" && method !== "code") {
+    throw new Error("Invalid pairing method.");
   }
 
-  // --------------------------------------------------
   // 2. Verify Bot instance
-  // --------------------------------------------------
 
   const {
     data: bot,
@@ -147,9 +204,7 @@ export async function startPairingRequest(
   }
 
   if (!bot) {
-    throw new Error(
-      "Bot instance was not found."
-    );
+    throw new Error("Bot instance was not found.");
   }
 
   if (
@@ -161,9 +216,7 @@ export async function startPairingRequest(
     );
   }
 
-  // --------------------------------------------------
   // 3. Verify session
-  // --------------------------------------------------
 
   const {
     data: sessionData,
@@ -186,13 +239,22 @@ export async function startPairingRequest(
     );
   }
 
-  if (!sessionData) {
+  if (!isBotSession(sessionData)) {
     throw new Error(
-      "Bot session was not found."
+      "Bot session was not found or has invalid data."
     );
   }
 
-  const session = sessionData as BotSession;
+  const session = sessionData;
+
+  if (
+    session.bot_id !== botId ||
+    session.session_id !== sessionId
+  ) {
+    throw new Error(
+      "Bot session identity does not match."
+    );
+  }
 
   if (session.status === "connected") {
     throw new Error(
@@ -206,9 +268,7 @@ export async function startPairingRequest(
     );
   }
 
-  // --------------------------------------------------
   // 4. Retrieve exact pairing request
-  // --------------------------------------------------
 
   const {
     data: pairingData,
@@ -242,17 +302,24 @@ export async function startPairingRequest(
     );
   }
 
-  if (!pairingData) {
+  if (!isPairingRequest(pairingData)) {
     throw new Error(
-      "Pairing request was not found."
+      "Pairing request was not found or has invalid data."
     );
   }
 
-  const pairing = pairingData as PairingRequest;
+  const pairing = pairingData;
 
-  // --------------------------------------------------
+  if (
+    pairing.pairing_id !== pairingId ||
+    pairing.bot_id !== botId
+  ) {
+    throw new Error(
+      "Pairing request identity does not match."
+    );
+  }
+
   // 5. Verify pairing request status
-  // --------------------------------------------------
 
   if (pairing.status !== "queued") {
     throw new Error(
@@ -266,9 +333,7 @@ export async function startPairingRequest(
     );
   }
 
-  // --------------------------------------------------
   // 6. Verify expiration
-  // --------------------------------------------------
 
   if (!pairing.expires_at) {
     throw new Error(
@@ -289,9 +354,7 @@ export async function startPairingRequest(
     );
   }
 
-  // --------------------------------------------------
   // 7. Decrypt Pair Code phone number when required
-  // --------------------------------------------------
 
   let phone: string | null = null;
 
@@ -325,9 +388,7 @@ export async function startPairingRequest(
     }
   }
 
-  // --------------------------------------------------
   // 8. Atomically claim the pairing request
-  // --------------------------------------------------
 
   const {
     data: claimed,
@@ -364,9 +425,7 @@ export async function startPairingRequest(
     );
   }
 
-  // --------------------------------------------------
   // 9. Start Railway Worker pairing socket
-  // --------------------------------------------------
 
   try {
     await startSocket(
@@ -378,10 +437,6 @@ export async function startPairingRequest(
       expiresAt
     );
   } catch (error) {
-    // Only this pairing request is marked as failed.
-    // Never overwrite another pairing operation's
-    // shared session status from this function.
-
     await setPairingFailed(
       botId,
       pairingId,
@@ -403,9 +458,7 @@ export async function disconnectPairing(
   sessionId: string,
   preserveSession: boolean
 ): Promise<void> {
-  // --------------------------------------------------
   // 1. Validate identifiers
-  // --------------------------------------------------
 
   if (
     !isUuid(botId) ||
@@ -422,12 +475,10 @@ export async function disconnectPairing(
     );
   }
 
-  // --------------------------------------------------
   // 2. Verify session exists
-  // --------------------------------------------------
 
   const {
-    data: session,
+    data: sessionData,
     error: sessionError
   } = await supabase
     .from("jarvis_bot_session_state")
@@ -447,37 +498,43 @@ export async function disconnectPairing(
     );
   }
 
-  if (!session) {
+  if (!isBotSession(sessionData)) {
     throw new Error(
-      "Bot session was not found."
+      "Bot session was not found or has invalid data."
     );
   }
 
-  // Do not disconnect an already registered session.
+  const session = sessionData;
+
+  if (
+    session.bot_id !== botId ||
+    session.session_id !== sessionId
+  ) {
+    throw new Error(
+      "Bot session identity does not match."
+    );
+  }
+
+  // Never disconnect an already connected session.
+
   if (session.status === "connected") {
     throw new Error(
       "This WhatsApp session is already connected. Its saved session cannot be disconnected through the pairing cancellation endpoint."
     );
   }
 
-  // --------------------------------------------------
   // 3. Stop only the selected temporary socket
-  // --------------------------------------------------
 
   const pairingId = await disconnectSocket(
     botId,
     sessionId
   );
 
-  // No active pairing socket.
-  // Existing session data remains untouched.
   if (!pairingId) {
     return;
   }
 
-  // --------------------------------------------------
   // 4. Update matching pairing request
-  // --------------------------------------------------
 
   const {
     error: updateError
@@ -510,6 +567,6 @@ export async function disconnectPairing(
     );
   }
 
-  // The Worker updates the temporary session status.
-  // Authentication records are intentionally preserved.
+  // The Worker owns the temporary session lifecycle.
+  // Authentication records remain untouched.
 }
