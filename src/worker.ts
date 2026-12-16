@@ -3,7 +3,10 @@ import makeWASocket, {
   DisconnectReason
 } from "@whiskeysockets/baileys";
 
-import type { AuthenticationState } from "@whiskeysockets/baileys";
+import type {
+  AuthenticationState
+} from "@whiskeysockets/baileys";
+
 import { performance } from "node:perf_hooks";
 
 import { config } from "./config.js";
@@ -14,10 +17,12 @@ type PairMethod = "qr" | "code";
 
 type ActiveSocket = {
   socket: ReturnType<typeof makeWASocket>;
-  pairingId: string | null;
+  botId: string;
+  sessionId: string;
+  pairingId: string;
   method: PairMethod;
   phone: string | null;
-  expiresAt: number | null;
+  expiresAt: number;
   wasConnected: boolean;
   manualStop: boolean;
   pairingCodeRequested: boolean;
@@ -35,68 +40,8 @@ let shuttingDown = false;
 let activeMode: "pairing" | "connected" | "maintenance" =
   "maintenance";
 
-async function updatePairing(
-  pairingId: string,
-  values: Record<string, unknown>
-): Promise<void> {
-  const { error } = await supabase
-    .from("jarvis_pairing_state")
-    .update({
-      ...values,
-      updated_at: new Date().toISOString()
-    })
-    .eq("id", 1)
-    .eq("pairing_id", pairingId);
-
-  if (error) {
-    throw new Error("Pairing state update failed.");
-  }
-}
-
-async function updateSession(
-  values: Record<string, unknown>
-): Promise<void> {
-  const { error } = await supabase
-    .from("jarvis_session_state")
-    .update({
-      ...values,
-      updated_at: new Date().toISOString()
-    })
-    .eq("id", 1);
-
-  if (error) {
-    throw new Error("Session state update failed.");
-  }
-}
-
-async function updateControl(): Promise<void> {
-  const { error } = await supabase
-    .from("jarvis_worker_control")
-    .upsert(
-      {
-        id: 1,
-        worker_instance_id: config.workerInstanceId,
-        active_mode: activeMode,
-        active_pairing_id: active?.pairingId ?? null,
-        heartbeat_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      },
-      { onConflict: "id" }
-    );
-
-  if (error) {
-    throw new Error("Worker control update failed.");
-  }
-}
-
-function statusCode(error: unknown): number | undefined {
-  if (!error || typeof error !== "object") return undefined;
-
-  const output = (error as {
-    output?: { statusCode?: number };
-  }).output;
-
-  return output?.statusCode;
+function validUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
 function clearExpiryTimer(): void {
@@ -110,31 +55,85 @@ function clearTimers(): void {
   clearExpiryTimer();
 }
 
-async function markFailed(
-  pairingId: string | null,
-  message: string
+async function updatePairing(
+  current: Pick<ActiveSocket, "botId" | "pairingId">,
+  values: Record<string, unknown>
 ): Promise<void> {
-  if (pairingId) {
-    await updatePairing(pairingId, {
-      status: "failed",
-      error_message: message,
-      qr_data: null,
-      pairing_code: null
-    }).catch(() => undefined);
+  const { error } = await supabase
+    .from("jarvis_bot_pairing_requests")
+    .update({
+      ...values,
+      updated_at: new Date().toISOString()
+    })
+    .eq("bot_id", current.botId)
+    .eq("pairing_id", current.pairingId);
+
+  if (error) {
+    throw new Error("Pairing state update failed.");
+  }
+}
+
+async function updateSession(
+  current: Pick<ActiveSocket, "botId" | "sessionId">,
+  values: Record<string, unknown>
+): Promise<void> {
+  const { error } = await supabase
+    .from("jarvis_bot_session_state")
+    .update({
+      ...values,
+      updated_at: new Date().toISOString()
+    })
+    .eq("bot_id", current.botId)
+    .eq("session_id", current.sessionId);
+
+  if (error) {
+    throw new Error("Bot session state update failed.");
+  }
+}
+
+async function updateControl(): Promise<void> {
+  // Control information is intentionally kept in memory here.
+  // Do not write to the legacy single-user control table.
+}
+
+function statusCode(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") {
+    return undefined;
   }
 
-  await updateSession({
+  const output = (error as {
+    output?: { statusCode?: number };
+  }).output;
+
+  return output?.statusCode;
+}
+
+async function markFailed(
+  current: ActiveSocket,
+  message: string
+): Promise<void> {
+  await updatePairing(current, {
+    status: "failed",
+    error_message: message,
+    qr_data: null,
+    pairing_code: null
+  }).catch(() => undefined);
+
+  await updateSession(current, {
     status: "error"
   }).catch(() => undefined);
 
   activeMode = "maintenance";
-  await updateControl().catch(() => undefined);
+  await updateControl();
 }
 
 function getVerifiedSelfJid(
   accountJid: string | null
 ): string | null {
-  if (!accountJid || !accountJid.endsWith("@s.whatsapp.net")) {
+  if (
+    !accountJid ||
+    !accountJid.endsWith("@s.whatsapp.net")
+  ) {
     return null;
   }
 
@@ -142,7 +141,7 @@ function getVerifiedSelfJid(
     .slice(0, -"@s.whatsapp.net".length)
     .split(":")[0];
 
-  if (!localPart || !/^\d{8,15}$/.test(localPart)) {
+  if (!/^\d{8,15}$/.test(localPart)) {
     return null;
   }
 
@@ -154,7 +153,6 @@ async function sendSelfConfirmation(
   accountJid: string | null
 ): Promise<void> {
   if (
-    !current.pairingId ||
     current.confirmationSent ||
     !current.wasConnected
   ) {
@@ -164,9 +162,7 @@ async function sendSelfConfirmation(
   const selfJid = getVerifiedSelfJid(accountJid);
 
   if (!selfJid) {
-    console.error(
-      "Self-confirmation skipped: account JID is not a verified individual JID."
-    );
+    console.error("Self-confirmation skipped: invalid account JID.");
     return;
   }
 
@@ -180,9 +176,7 @@ async function sendSelfConfirmation(
     });
 
   if (claimError) {
-    console.error(
-      "Self-confirmation was already claimed or could not be claimed."
-    );
+    console.error("Pairing notification could not be claimed.");
     return;
   }
 
@@ -190,9 +184,10 @@ async function sendSelfConfirmation(
     const startedAt = performance.now();
 
     const { error: pingError } = await supabase
-      .from("jarvis_session_state")
-      .select("id")
-      .eq("id", 1)
+      .from("jarvis_bot_session_state")
+      .select("session_id")
+      .eq("bot_id", current.botId)
+      .eq("session_id", current.sessionId)
       .single();
 
     const pingMs = Math.max(
@@ -221,7 +216,7 @@ async function sendSelfConfirmation(
       text: message
     });
 
-    const { error: updateError } = await supabase
+    await supabase
       .from("jarvis_pairing_notifications")
       .update({
         status: "sent",
@@ -229,35 +224,22 @@ async function sendSelfConfirmation(
         error_message: null
       })
       .eq("pairing_id", current.pairingId);
-
-    if (updateError) {
-      console.error(
-        "Confirmation sent, but notification status could not be updated."
-      );
-    }
   } catch {
-    try {
-      const { error } = await supabase
-        .from("jarvis_pairing_notifications")
-        .update({
-          status: "failed",
-          error_message: "Confirmation delivery failed."
-        })
-        .eq("pairing_id", current.pairingId);
-
-      if (error) {
-        console.error("Could not update notification status.");
-      }
-    } catch {
-      console.error("Could not update notification status.");
-    }
+    await supabase
+      .from("jarvis_pairing_notifications")
+      .update({
+        status: "failed",
+        error_message: "Confirmation delivery failed."
+      })
+      .eq("pairing_id", current.pairingId)
+      .catch(() => undefined);
 
     console.error("Self-confirmation delivery failed.");
   }
 }
 
 /**
- * Incoming WhatsApp message listener.
+ * Logs only message metadata.
  * Does not log message text or sender identifiers.
  */
 function registerMessageListener(
@@ -274,24 +256,21 @@ function registerMessageListener(
     }
 
     for (const message of messages) {
-      if (message.key.fromMe) {
+      if (
+        message.key.fromMe ||
+        !message.key.remoteJid ||
+        message.key.remoteJid === "status@broadcast"
+      ) {
         continue;
       }
-
-      const remoteJid = message.key.remoteJid;
-
-      if (!remoteJid || remoteJid === "status@broadcast") {
-        continue;
-      }
-
-      const isGroup = remoteJid.endsWith("@g.us");
-      const hasContent = Boolean(message.message);
 
       console.log(
         "Incoming WhatsApp message received.",
         JSON.stringify({
-          chatType: isGroup ? "group" : "private",
-          hasContent,
+          chatType: message.key.remoteJid.endsWith("@g.us")
+            ? "group"
+            : "private",
+          hasContent: Boolean(message.message),
           timestamp: message.messageTimestamp
             ? Number(message.messageTimestamp)
             : null
@@ -301,14 +280,30 @@ function registerMessageListener(
   });
 }
 
-/**
- * Stop only the pending QR pairing.
- * Saved authentication credentials are never deleted here.
- */
-function expireQrPairing(
+function stopSocket(
   current: ActiveSocket,
-  pairingId: string
+  reason: string
 ): void {
+  if (current.manualStop) {
+    return;
+  }
+
+  current.manualStop = true;
+
+  if (active === current) {
+    active = null;
+  }
+
+  clearExpiryTimer();
+
+  try {
+    current.socket.end(new Error(reason));
+  } catch {
+    console.error("Could not close WhatsApp socket cleanly.");
+  }
+}
+
+function expirePairing(current: ActiveSocket): void {
   if (
     active !== current ||
     current.wasConnected ||
@@ -317,72 +312,86 @@ function expireQrPairing(
     return;
   }
 
-  current.manualStop = true;
+  stopSocket(current, "Pairing request expired.");
 
-  clearExpiryTimer();
-  current.socket.end(
-    new Error("QR pairing expired after 20 seconds.")
-  );
-
-  if (active === current) {
-    active = null;
-  }
-
-  void updatePairing(pairingId, {
+  void updatePairing(current, {
     status: "failed",
-    error_message:
-      "QR code expired after 20 seconds. Please generate a new QR code.",
+    error_message: "Pairing request expired. Please try again.",
     qr_data: null,
     pairing_code: null
   }).catch(() => undefined);
 
-  void updateSession({
+  void updateSession(current, {
     status: "disconnected"
   }).catch(() => undefined);
 
   activeMode = "maintenance";
-
-  void updateControl().catch(() => undefined);
+  void updateControl();
 }
 
 async function connectSocket(
-  pairingId: string | null,
+  botId: string,
+  sessionId: string,
+  pairingId: string,
   method: PairMethod,
   phone: string | null,
-  expiresAt: number | null,
-  resumeOnly = false
-): Promise<boolean> {
+  expiresAt: number
+): Promise<void> {
   if (shuttingDown) {
     throw new Error("Worker is shutting down.");
   }
 
   if (active || startInProgress) {
-    throw new Error("A WhatsApp socket is already active.");
+    throw new Error("A WhatsApp pairing is already active.");
+  }
+
+  if (
+    !validUuid(botId) ||
+    !validUuid(pairingId) ||
+    typeof sessionId !== "string" ||
+    sessionId.length < 8 ||
+    sessionId.length > 128
+  ) {
+    throw new Error("Invalid pairing identifiers.");
+  }
+
+  if (
+    method !== "qr" &&
+    method !== "code"
+  ) {
+    throw new Error("Invalid pairing method.");
+  }
+
+  if (
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= Date.now()
+  ) {
+    throw new Error("Pairing request has expired.");
   }
 
   startInProgress = true;
 
+  const identity = {
+    botId,
+    sessionId,
+    pairingId
+  };
+
   try {
     const { state, saveCreds } =
-      await createSupabaseAuthState();
+      await createSupabaseAuthState(botId, sessionId);
 
-    if (resumeOnly && !state.creds.registered) {
-      return false;
+    if (state.creds.registered) {
+      throw new Error(
+        "This session already contains registered credentials. Create a fresh session to pair again."
+      );
     }
 
-    if (
-      expiresAt !== null &&
-      expiresAt <= Date.now() &&
-      !resumeOnly
-    ) {
-      throw new Error("Pairing request has expired.");
-    }
-
-    await updateSession({
+    await updateSession(identity, {
       status: "connecting"
     });
 
-    activeMode = resumeOnly ? "maintenance" : "pairing";
+    activeMode = "pairing";
     await updateControl();
 
     const socket = makeWASocket({
@@ -393,6 +402,8 @@ async function connectSocket(
 
     const current: ActiveSocket = {
       socket,
+      botId,
+      sessionId,
       pairingId,
       method,
       phone,
@@ -406,20 +417,22 @@ async function connectSocket(
 
     active = current;
 
-    // Serialize credential writes so pairing completion can wait for all
-    // pending Baileys credential updates before closing the socket.
-    let credentialSaveQueue: Promise<void> = Promise.resolve();
+    let credentialSaveQueue: Promise<void> =
+      Promise.resolve();
+
     let credentialSaveFailed = false;
 
     socket.ev.on("creds.update", () => {
-      credentialSaveQueue = credentialSaveQueue.then(async () => {
-        try {
-          await saveCreds();
-        } catch {
-          credentialSaveFailed = true;
-          console.error("Could not persist updated authentication.");
+      credentialSaveQueue = credentialSaveQueue.then(
+        async () => {
+          try {
+            await saveCreds();
+          } catch {
+            credentialSaveFailed = true;
+            console.error("Authentication persistence failed.");
+          }
         }
-      });
+      );
     });
 
     registerMessageListener(current);
@@ -428,47 +441,33 @@ async function connectSocket(
       void (async () => {
         if (
           update.qr &&
-          !state.creds.registered &&
-          !current.wasConnected
+          !current.wasConnected &&
+          !current.manualStop
         ) {
-          if (method === "qr" && pairingId) {
+          if (method === "qr") {
             if (!current.qrTimeoutStarted) {
               current.qrTimeoutStarted = true;
 
-              clearExpiryTimer();
-
               expiryTimer = setTimeout(() => {
-                expireQrPairing(current, pairingId);
-              }, 20_000);
+                expirePairing(current);
+              }, Math.min(
+                20_000,
+                Math.max(1, expiresAt - Date.now())
+              ));
 
               expiryTimer.unref();
             }
 
-            await updatePairing(pairingId, {
+            await updatePairing(current, {
               status: "qr",
               qr_data: update.qr,
               pairing_code: null,
               error_message: null
             });
-
-            if (current.manualStop || active !== current) {
-              if (current.manualStop) {
-                await updatePairing(pairingId, {
-                  status: "failed",
-                  error_message:
-                    "QR code expired after 20 seconds. Please generate a new QR code.",
-                  qr_data: null,
-                  pairing_code: null
-                }).catch(() => undefined);
-              }
-
-              return;
-            }
           }
 
           if (
             method === "code" &&
-            pairingId &&
             phone &&
             !current.pairingCodeRequested
           ) {
@@ -477,11 +476,14 @@ async function connectSocket(
             try {
               const code = await socket.requestPairingCode(phone);
 
-              if (current.manualStop || active !== current) {
+              if (
+                current.manualStop ||
+                active !== current
+              ) {
                 return;
               }
 
-              await updatePairing(pairingId, {
+              await updatePairing(current, {
                 status: "code",
                 qr_data: null,
                 pairing_code: code,
@@ -489,22 +491,23 @@ async function connectSocket(
               });
             } catch {
               await markFailed(
-                pairingId,
-                "WhatsApp could not issue a pairing code. Please try again later."
+                current,
+                "WhatsApp could not issue a pairing code. Please try again."
               );
 
-              current.manualStop = true;
-              socket.end(new Error("Pairing code request failed."));
-
-              if (active === current) active = null;
+              stopSocket(current, "Pairing code request failed.");
             }
           }
         }
 
-        if (update.connection === "open" && !current.wasConnected) {
+        if (
+          update.connection === "open" &&
+          !current.wasConnected &&
+          !current.manualStop
+        ) {
           clearExpiryTimer();
 
-          // Persist complete auth credentials before declaring pairing done.
+          // Persist credentials and wait for all queued updates.
           try {
             await saveCreds();
             await credentialSaveQueue;
@@ -513,15 +516,16 @@ async function connectSocket(
           }
 
           if (credentialSaveFailed) {
-            current.manualStop = true;
-            if (active === current) active = null;
-            current.socket.end(
-              new Error("Could not persist the paired authentication state.")
+            stopSocket(
+              current,
+              "Authentication persistence failed."
             );
+
             await markFailed(
-              pairingId,
-              "Could not securely save the complete WhatsApp session. Please pair again."
+              current,
+              "Could not securely save the complete WhatsApp session."
             );
+
             return;
           }
 
@@ -532,21 +536,22 @@ async function connectSocket(
             state.creds.me?.id ||
             null;
 
-          await updateSession({
+          const now = new Date().toISOString();
+
+          await updateSession(current, {
             status: "connected",
             account_jid: accountJid,
-            connected_at: new Date().toISOString()
+            connected_at: now,
+            last_saved_at: now
           });
 
-          if (pairingId) {
-            await updatePairing(pairingId, {
-              status: "connected",
-              account_jid: accountJid,
-              qr_data: null,
-              pairing_code: null,
-              error_message: null
-            });
-          }
+          await updatePairing(current, {
+            status: "connected",
+            account_jid: accountJid,
+            qr_data: null,
+            pairing_code: null,
+            error_message: null
+          });
 
           activeMode = "connected";
           await updateControl();
@@ -556,26 +561,35 @@ async function connectSocket(
             accountJid
           );
 
-          // Railway is a pairing/session bootstrapper only. Keep the paired
-          // status in Supabase, but close its WhatsApp socket immediately.
-          // Main Bot is responsible for the sole long-lived WhatsApp connection.
+          // Wait until all credential updates are stored before closing.
           await credentialSaveQueue;
 
           if (credentialSaveFailed) {
-            throw new Error("Authentication state could not be fully saved.");
+            await markFailed(
+              current,
+              "Authentication state could not be fully saved."
+            );
+
+            stopSocket(
+              current,
+              "Authentication persistence failed."
+            );
+
+            return;
           }
 
-          current.manualStop = true;
-          if (active === current) {
-            active = null;
-          }
+          // Railway is a pairing bootstrapper only.
+          // The Main Bot owns the long-lived WhatsApp connection.
+          stopSocket(
+            current,
+            "Pairing completed; encrypted session saved."
+          );
 
-          current.socket.end(new Error("Pairing completed; session saved."));
           activeMode = "maintenance";
           await updateControl();
 
           console.log(
-            "Pairing completed. Auth state saved; Railway WhatsApp socket disconnected."
+            "Pairing completed. Session saved; pairing socket closed."
           );
         }
 
@@ -586,11 +600,9 @@ async function connectSocket(
 
           clearExpiryTimer();
 
-          // A deliberate post-pairing disconnect is expected. Do not change
-          // the saved-session status and never reconnect from this worker.
           if (current.manualStop || shuttingDown) {
             activeMode = "maintenance";
-            await updateControl().catch(() => undefined);
+            await updateControl();
             return;
           }
 
@@ -599,22 +611,31 @@ async function connectSocket(
           );
 
           if (current.wasConnected) {
-            await updateSession({
+            await updateSession(current, {
               status: "connected"
             });
 
             activeMode = "maintenance";
             await updateControl();
+
             console.log(
-              "WhatsApp socket closed. Saved session remains available for Main Bot."
+              "Pairing socket closed. Saved session remains available."
             );
+
             return;
           }
 
           if (code === DisconnectReason.loggedOut) {
-            await updateSession({
+            await updateSession(current, {
               status: "logged_out"
             });
+
+            await updatePairing(current, {
+              status: "failed",
+              error_message: "WhatsApp reported a logged-out session.",
+              qr_data: null,
+              pairing_code: null
+            }).catch(() => undefined);
 
             activeMode = "maintenance";
             await updateControl();
@@ -622,7 +643,7 @@ async function connectSocket(
           }
 
           await markFailed(
-            pairingId,
+            current,
             "WhatsApp connection closed before pairing completed."
           );
         }
@@ -631,114 +652,83 @@ async function connectSocket(
       });
     });
 
-    if (
-      method === "code" &&
-      pairingId &&
-      expiresAt !== null
-    ) {
-      const remaining = expiresAt - Date.now();
+    const remaining = expiresAt - Date.now();
 
-      if (remaining <= 0) {
-        current.manualStop = true;
-        socket.end(new Error("Pairing request expired."));
-
-        if (active === current) active = null;
-
-        await updatePairing(pairingId, {
-          status: "failed",
-          error_message: "Pairing request expired.",
-          qr_data: null,
-          pairing_code: null
-        });
-
-        await updateSession({ status: "disconnected" });
-
-        activeMode = "maintenance";
-        await updateControl();
-
-        return false;
-      }
-
-      expiryTimer = setTimeout(() => {
-        if (
-          active !== current ||
-          current.wasConnected ||
-          current.manualStop
-        ) {
-          return;
-        }
-
-        current.manualStop = true;
-        socket.end(new Error("Pairing request expired."));
-
-        if (active === current) active = null;
-
-        void updatePairing(pairingId, {
-          status: "failed",
-          error_message: "Pairing request expired.",
-          qr_data: null,
-          pairing_code: null
-        }).catch(() => undefined);
-
-        void updateSession({
-          status: "disconnected"
-        }).catch(() => undefined);
-
-        activeMode = "maintenance";
-
-        void updateControl().catch(() => undefined);
-      }, remaining);
-
-      expiryTimer.unref();
+    if (remaining <= 0) {
+      stopSocket(current, "Pairing request expired.");
+      await updatePairing(current, {
+        status: "failed",
+        error_message: "Pairing request expired.",
+        qr_data: null,
+        pairing_code: null
+      });
+      await updateSession(current, {
+        status: "disconnected"
+      });
+      return;
     }
 
-    return true;
+    expiryTimer = setTimeout(() => {
+      expirePairing(current);
+    }, remaining);
+
+    expiryTimer.unref();
+  } catch (error) {
+    if (active && active.botId === botId) {
+      stopSocket(active, "Pairing startup failed.");
+    }
+
+    throw error;
   } finally {
     startInProgress = false;
   }
 }
 
 export async function startSocket(
+  botId: string,
+  sessionId: string,
   pairingId: string,
   method: PairMethod,
   phone: string | null,
   expiresAt: number
 ): Promise<void> {
-  if (
-    active ||
-    startInProgress ||
-    shuttingDown
-  ) {
-    throw new Error("A WhatsApp socket is already active.");
-  }
-
-  const started = await connectSocket(
+  await connectSocket(
+    botId,
+    sessionId,
     pairingId,
     method,
     phone,
     expiresAt
   );
 
-  if (!started) {
+  if (!active && activeMode !== "maintenance") {
     throw new Error("Could not start WhatsApp pairing.");
   }
 }
 
-export async function disconnectSocket(): Promise<void> {
-  clearTimers();
-
+export async function disconnectSocket(
+  botId: string,
+  sessionId: string
+): Promise<void> {
   const current = active;
-  active = null;
 
-  if (current) {
-    current.manualStop = true;
-    current.socket.end(new Error("Manual disconnect."));
+  if (!current) {
+    return;
   }
 
-  // A successfully paired session remains "connected" in the database even
-  // though this pairing-only service has no live WhatsApp socket.
-  if (!current?.wasConnected) {
-    await updateSession({
+  if (
+    current.botId !== botId ||
+    current.sessionId !== sessionId
+  ) {
+    throw new Error("Active socket does not belong to this session.");
+  }
+
+  const wasConnected = current.wasConnected;
+
+  stopSocket(current, "Pairing socket manually stopped.");
+
+  if (!wasConnected) {
+    await updateSession(current, {
       status: "disconnected"
     });
   }
@@ -748,8 +738,6 @@ export async function disconnectSocket(): Promise<void> {
 }
 
 export async function startHeartbeat(): Promise<void> {
-  await updateControl();
-
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
   }
@@ -761,10 +749,14 @@ export async function startHeartbeat(): Promise<void> {
   }, 15_000);
 
   heartbeatTimer.unref();
+
+  await updateControl();
 }
 
 export async function shutdownWorker(): Promise<void> {
-  if (shuttingDown) return;
+  if (shuttingDown) {
+    return;
+  }
 
   shuttingDown = true;
 
@@ -776,20 +768,20 @@ export async function shutdownWorker(): Promise<void> {
   }
 
   const current = active;
-  active = null;
 
   if (current) {
-    current.manualStop = true;
-    current.socket.end(new Error("Worker shutting down."));
+    // Do not overwrite a successfully saved session status.
+    stopSocket(current, "Worker shutting down.");
+
+    if (!current.wasConnected) {
+      await updateSession(current, {
+        status: "disconnected"
+      }).catch(() => undefined);
+    }
   }
 
   activeMode = "maintenance";
-
-  await updateSession({
-    status: "disconnected"
-  }).catch(() => undefined);
-
-  await updateControl().catch(() => undefined);
+  await updateControl();
 }
 
 export function healthSnapshot() {
@@ -811,8 +803,9 @@ export function isWhatsAppReady(): boolean {
 }
 
 /**
- * Send a movie document using a temporary private HTTPS URL.
- * The URL must belong to the configured Railway Bucket endpoint.
+ * Retained for compatibility with the existing Movie Center module.
+ * The pairing worker intentionally closes its WhatsApp socket after pairing.
+ * Long-lived document delivery must be handled by the Main Bot.
  */
 export async function sendMovieDocument(
   recipientJid: string,
@@ -827,7 +820,9 @@ export async function sendMovieDocument(
     !current.wasConnected ||
     current.manualStop
   ) {
-    throw new Error("WhatsApp is not connected.");
+    throw new Error(
+      "The pairing worker has no active long-lived WhatsApp connection. Use the Main Bot for document delivery."
+    );
   }
 
   if (
