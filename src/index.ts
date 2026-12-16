@@ -15,16 +15,10 @@ import {
 } from "./pairing.js";
 
 import {
-  resumeSavedSession,
   shutdownWorker,
   startHeartbeat,
   healthSnapshot,
 } from "./worker.js";
-
-import {
-  startMovieDeliveryProcessor,
-  stopMovieDeliveryProcessor,
-} from "./movie-delivery.js";
 
 import { supabase } from "./supabase.js";
 
@@ -337,56 +331,19 @@ const server = createServer((req, res) => {
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`NEXORA Worker listening on port ${PORT}`);
 
-  void (async () => {
-    try {
-      // Start worker heartbeat
-      await startHeartbeat();
-
+  void startHeartbeat()
+    .then(() => {
       console.log("Worker heartbeat started.");
-
-      // Recover only previously active sessions
-      const { data: session, error } = await supabase
-        .from("jarvis_session_state")
-        .select("status")
-        .eq("id", 1)
-        .maybeSingle();
-
-      if (error) {
-        throw error;
-      }
-
-      if (
-        session?.status === "connected" ||
-        session?.status === "connecting"
-      ) {
-        console.log("Resuming saved WhatsApp session...");
-
-        await resumeSavedSession();
-      } else {
-        console.log("No active session to resume.");
-      }
-    } catch (error) {
-      console.error(
-        "Worker startup initialization failed:",
-        error instanceof Error
-          ? error.message
-          : "Unknown error",
+      console.log(
+        "Pairing-only mode enabled. Saved WhatsApp sessions will not be resumed here."
       );
-    }
-
-    // Start the movie queue processor.
-    // It waits until WhatsApp is connected before claiming tasks.
-    try {
-      startMovieDeliveryProcessor();
-    } catch (error) {
+    })
+    .catch((error: unknown) => {
       console.error(
-        "Movie delivery processor startup failed:",
-        error instanceof Error
-          ? error.message
-          : "Unknown error",
+        "Worker heartbeat startup failed:",
+        error instanceof Error ? error.message : "Unknown error",
       );
-    }
-  })();
+    });
 });
 
 async function gracefulShutdown(
@@ -397,9 +354,6 @@ async function gracefulShutdown(
   shuttingDown = true;
 
   console.log(`Received ${signal}. Shutting down...`);
-
-  // Stop accepting new movie delivery tasks.
-  stopMovieDeliveryProcessor();
 
   const closePromise = new Promise<void>((resolve) => {
     server.close(() => resolve());

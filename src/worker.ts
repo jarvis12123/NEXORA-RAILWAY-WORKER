@@ -26,7 +26,6 @@ type ActiveSocket = {
 };
 
 let active: ActiveSocket | null = null;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -100,13 +99,6 @@ function statusCode(error: unknown): number | undefined {
   return output?.statusCode;
 }
 
-function clearReconnectTimer(): void {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
 function clearExpiryTimer(): void {
   if (expiryTimer) {
     clearTimeout(expiryTimer);
@@ -115,7 +107,6 @@ function clearExpiryTimer(): void {
 }
 
 function clearTimers(): void {
-  clearReconnectTimer();
   clearExpiryTimer();
 }
 
@@ -329,8 +320,6 @@ function expireQrPairing(
   current.manualStop = true;
 
   clearExpiryTimer();
-  clearReconnectTimer();
-
   current.socket.end(
     new Error("QR pairing expired after 20 seconds.")
   );
@@ -417,9 +406,19 @@ async function connectSocket(
 
     active = current;
 
+    // Serialize credential writes so pairing completion can wait for all
+    // pending Baileys credential updates before closing the socket.
+    let credentialSaveQueue: Promise<void> = Promise.resolve();
+    let credentialSaveFailed = false;
+
     socket.ev.on("creds.update", () => {
-      void saveCreds().catch(() => {
-        console.error("Could not persist updated authentication.");
+      credentialSaveQueue = credentialSaveQueue.then(async () => {
+        try {
+          await saveCreds();
+        } catch {
+          credentialSaveFailed = true;
+          console.error("Could not persist updated authentication.");
+        }
       });
     });
 
@@ -502,12 +501,31 @@ async function connectSocket(
           }
         }
 
-        if (update.connection === "open") {
-          current.wasConnected = true;
-
+        if (update.connection === "open" && !current.wasConnected) {
           clearExpiryTimer();
 
-          await saveCreds();
+          // Persist complete auth credentials before declaring pairing done.
+          try {
+            await saveCreds();
+            await credentialSaveQueue;
+          } catch {
+            credentialSaveFailed = true;
+          }
+
+          if (credentialSaveFailed) {
+            current.manualStop = true;
+            if (active === current) active = null;
+            current.socket.end(
+              new Error("Could not persist the paired authentication state.")
+            );
+            await markFailed(
+              pairingId,
+              "Could not securely save the complete WhatsApp session. Please pair again."
+            );
+            return;
+          }
+
+          current.wasConnected = true;
 
           const accountJid =
             socket.user?.id ||
@@ -538,7 +556,27 @@ async function connectSocket(
             accountJid
           );
 
-          console.log("WhatsApp connection is ready.");
+          // Railway is a pairing/session bootstrapper only. Keep the paired
+          // status in Supabase, but close its WhatsApp socket immediately.
+          // Main Bot is responsible for the sole long-lived WhatsApp connection.
+          await credentialSaveQueue;
+
+          if (credentialSaveFailed) {
+            throw new Error("Authentication state could not be fully saved.");
+          }
+
+          current.manualStop = true;
+          if (active === current) {
+            active = null;
+          }
+
+          current.socket.end(new Error("Pairing completed; session saved."));
+          activeMode = "maintenance";
+          await updateControl();
+
+          console.log(
+            "Pairing completed. Auth state saved; Railway WhatsApp socket disconnected."
+          );
         }
 
         if (update.connection === "close") {
@@ -548,13 +586,30 @@ async function connectSocket(
 
           clearExpiryTimer();
 
+          // A deliberate post-pairing disconnect is expected. Do not change
+          // the saved-session status and never reconnect from this worker.
           if (current.manualStop || shuttingDown) {
+            activeMode = "maintenance";
+            await updateControl().catch(() => undefined);
             return;
           }
 
           const code = statusCode(
             update.lastDisconnect?.error
           );
+
+          if (current.wasConnected) {
+            await updateSession({
+              status: "connected"
+            });
+
+            activeMode = "maintenance";
+            await updateControl();
+            console.log(
+              "WhatsApp socket closed. Saved session remains available for Main Bot."
+            );
+            return;
+          }
 
           if (code === DisconnectReason.loggedOut) {
             await updateSession({
@@ -566,57 +621,10 @@ async function connectSocket(
             return;
           }
 
-          if (code === DisconnectReason.connectionReplaced) {
-            await updateSession({
-              status: "disconnected"
-            });
-
-            activeMode = "maintenance";
-            await updateControl();
-            return;
-          }
-
-          if (!current.wasConnected && !state.creds.registered) {
-            await markFailed(
-              pairingId,
-              "WhatsApp connection closed before pairing completed."
-            );
-            return;
-          }
-
-          await updateSession({
-            status: "disconnected"
-          });
-
-          activeMode = "maintenance";
-          await updateControl();
-
-          clearReconnectTimer();
-
-          const delay =
-            code === DisconnectReason.restartRequired ? 0 : 3000;
-
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-
-            if (shuttingDown || active || startInProgress) {
-              return;
-            }
-
-            void connectSocket(
-              current.pairingId,
-              current.method,
-              current.phone,
-              null,
-              true
-            ).catch(() => {
-              activeMode = "maintenance";
-              void updateSession({ status: "error" }).catch(() => undefined);
-              void updateControl().catch(() => undefined);
-            });
-          }, delay);
-
-          reconnectTimer.unref();
+          await markFailed(
+            pairingId,
+            "WhatsApp connection closed before pairing completed."
+          );
         }
       })().catch(() => {
         console.error("WhatsApp connection state update failed.");
@@ -699,7 +707,6 @@ export async function startSocket(
   if (
     active ||
     startInProgress ||
-    reconnectTimer ||
     shuttingDown
   ) {
     throw new Error("A WhatsApp socket is already active.");
@@ -728,31 +735,16 @@ export async function disconnectSocket(): Promise<void> {
     current.socket.end(new Error("Manual disconnect."));
   }
 
-  await updateSession({
-    status: "disconnected"
-  });
+  // A successfully paired session remains "connected" in the database even
+  // though this pairing-only service has no live WhatsApp socket.
+  if (!current?.wasConnected) {
+    await updateSession({
+      status: "disconnected"
+    });
+  }
 
   activeMode = "maintenance";
   await updateControl();
-}
-
-export async function resumeSavedSession(): Promise<void> {
-  if (
-    active ||
-    startInProgress ||
-    reconnectTimer ||
-    shuttingDown
-  ) {
-    return;
-  }
-
-  await connectSocket(
-    null,
-    "qr",
-    null,
-    null,
-    true
-  );
 }
 
 export async function startHeartbeat(): Promise<void> {

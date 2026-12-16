@@ -97,7 +97,7 @@ export async function disconnectPairing(
 
   if (
     data?.pairing_id &&
-    ["starting", "qr", "code", "connected"].includes(data.status)
+    ["starting", "qr", "code"].includes(data.status)
   ) {
     const { error: updateError } = await supabase
       .from("jarvis_pairing_state")
