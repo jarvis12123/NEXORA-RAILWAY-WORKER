@@ -2,22 +2,21 @@
 import {
   createServer,
   type IncomingMessage,
-  type ServerResponse,
+  type ServerResponse
 } from "node:http";
 
 import { timingSafeEqual } from "node:crypto";
 
 import { config } from "./config.js";
-
 import {
   startPairingRequest,
-  disconnectPairing,
+  disconnectPairing
 } from "./pairing.js";
 
 import {
   shutdownWorker,
   startHeartbeat,
-  healthSnapshot,
+  healthSnapshot
 } from "./worker.js";
 
 import { supabase } from "./supabase.js";
@@ -32,14 +31,16 @@ type JsonObject = Record<string, unknown>;
 function sendJson(
   res: ServerResponse,
   statusCode: number,
-  data: JsonObject,
+  data: JsonObject
 ): void {
-  if (res.headersSent || res.destroyed) return;
+  if (res.headersSent || res.destroyed) {
+    return;
+  }
 
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
+    "X-Content-Type-Options": "nosniff"
   });
 
   res.end(JSON.stringify(data));
@@ -63,7 +64,7 @@ function isAuthorized(req: IncomingMessage): boolean {
 }
 
 async function readJsonBody(
-  req: IncomingMessage,
+  req: IncomingMessage
 ): Promise<JsonObject> {
   const chunks: Buffer[] = [];
   let totalSize = 0;
@@ -87,7 +88,7 @@ async function readJsonBody(
   }
 
   const parsed: unknown = JSON.parse(
-    Buffer.concat(chunks).toString("utf8"),
+    Buffer.concat(chunks).toString("utf8")
   );
 
   if (
@@ -104,47 +105,71 @@ async function readJsonBody(
 function isValidUuid(value: unknown): value is string {
   return (
     typeof value === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      value,
-    )
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+  );
+}
+
+function isValidSessionId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 8 &&
+    value.length <= 128 &&
+    /^[a-zA-Z0-9_-]+$/.test(value)
   );
 }
 
 async function handleStatusRequest(
   res: ServerResponse,
+  url: URL
 ): Promise<void> {
-  const snapshot = healthSnapshot();
+  const botId = url.searchParams.get("botId");
+  const sessionId = url.searchParams.get("sessionId");
 
-  const { data: session, error } = await supabase
-    .from("jarvis_session_state")
-    .select(
-      "status,connected_at,last_saved_at,updated_at",
-    )
-    .eq("id", 1)
-    .maybeSingle();
-
-  if (error) {
-    console.error(
-      "Could not retrieve session status:",
-      error.message,
-    );
-
-    sendJson(res, 503, {
+  if (
+    !isValidUuid(botId) ||
+    !isValidSessionId(sessionId)
+  ) {
+    sendJson(res, 400, {
       success: false,
-      error: "Could not retrieve session status",
+      error: "Valid botId and sessionId are required."
     });
 
     return;
   }
 
-  const sessionStatus =
-    typeof session?.status === "string"
-      ? session.status
-      : "unknown";
+  const snapshot = healthSnapshot();
 
-  const connected =
-    sessionStatus === "connected" &&
-    snapshot.socket_active === true;
+  const { data: session, error } = await supabase
+    .from("jarvis_bot_session_state")
+    .select(
+      "bot_id,session_id,status,account_jid,connected_at,last_saved_at,updated_at"
+    )
+    .eq("bot_id", botId)
+    .eq("session_id", sessionId)
+    .maybeSingle();
+
+  if (error) {
+    console.error(
+      "Could not retrieve bot session status:",
+      error.message
+    );
+
+    sendJson(res, 503, {
+      success: false,
+      error: "Could not retrieve session status."
+    });
+
+    return;
+  }
+
+  if (!session) {
+    sendJson(res, 404, {
+      success: false,
+      error: "Bot session was not found."
+    });
+
+    return;
+  }
 
   sendJson(res, 200, {
     success: true,
@@ -154,39 +179,41 @@ async function handleStatusRequest(
       status: snapshot.status,
       active_mode: snapshot.active_mode,
       socket_active: snapshot.socket_active,
-      heartbeat_at: snapshot.heartbeat_at,
+      heartbeat_at: snapshot.heartbeat_at
     },
 
     whatsapp: {
-      connected,
-      session_status: sessionStatus,
-      connected_at: session?.connected_at ?? null,
-      last_saved_at: session?.last_saved_at ?? null,
-      updated_at: session?.updated_at ?? null,
+      session_status: session.status,
+      account_jid: session.account_jid,
+      connected_at: session.connected_at,
+      last_saved_at: session.last_saved_at,
+      updated_at: session.updated_at
     },
 
-    timestamp: new Date().toISOString(),
+    timestamp: new Date().toISOString()
   });
 }
 
 async function handleRequest(
   req: IncomingMessage,
-  res: ServerResponse,
+  res: ServerResponse
 ): Promise<void> {
   const method = req.method || "GET";
 
-  const pathname = new URL(
+  const url = new URL(
     req.url || "/",
-    `http://${req.headers.host || "localhost"}`,
-  ).pathname;
+    `http://${req.headers.host || "localhost"}`
+  );
 
-  // Public health endpoint
+  const pathname = url.pathname;
+
+  // Public health endpoint.
   if (method === "GET" && pathname === "/health") {
     sendJson(res, 200, {
       success: true,
       service: "NEXORA WhatsApp Worker",
       status: shuttingDown ? "shutting_down" : "running",
-      timestamp: new Date().toISOString(),
+      timestamp: new Date().toISOString()
     });
 
     return;
@@ -195,90 +222,134 @@ async function handleRequest(
   if (shuttingDown) {
     sendJson(res, 503, {
       success: false,
-      error: "Worker is shutting down",
+      error: "Worker is shutting down."
     });
 
     return;
   }
 
-  // API authentication
+  // All other endpoints require the Worker API token.
   if (!isAuthorized(req)) {
     sendJson(res, 401, {
       success: false,
-      error: "Unauthorized",
+      error: "Unauthorized."
     });
 
     return;
   }
 
-  // Authenticated worker status endpoint
   if (method === "GET" && pathname === "/status") {
-    await handleStatusRequest(res);
+    await handleStatusRequest(res, url);
     return;
   }
 
   if (method !== "POST") {
     sendJson(res, 405, {
       success: false,
-      error: "Method not allowed",
+      error: "Method not allowed."
     });
 
     return;
   }
 
-  // Start pairing
+  // Start a pairing request for a specific Bot and session.
   if (pathname === "/pairing/start") {
     const body = await readJsonBody(req);
 
-    if (!isValidUuid(body.pairingId)) {
+    if (!isValidUuid(body.botId)) {
       sendJson(res, 400, {
         success: false,
-        error: "Invalid pairingId",
+        error: "Invalid botId."
       });
 
       return;
     }
 
-    if (body.method !== "qr" && body.method !== "code") {
+    if (!isValidSessionId(body.sessionId)) {
       sendJson(res, 400, {
         success: false,
-        error: "Method must be qr or code",
+        error: "Invalid sessionId."
+      });
+
+      return;
+    }
+
+    if (!isValidUuid(body.pairingId)) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Invalid pairingId."
+      });
+
+      return;
+    }
+
+    if (
+      body.method !== "qr" &&
+      body.method !== "code"
+    ) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Method must be qr or code."
       });
 
       return;
     }
 
     await startPairingRequest(
+      body.botId,
+      body.sessionId,
       body.pairingId,
-      body.method,
+      body.method
     );
 
     sendJson(res, 200, {
       success: true,
-      message: "Pairing request accepted",
+      message: "Pairing request accepted."
     });
 
     return;
   }
 
-  // Disconnect while preserving saved authentication
+  // Disconnect the pairing socket without deleting saved credentials.
   if (pathname === "/pairing/disconnect") {
     const body = await readJsonBody(req);
 
-    if (body.preserveSession !== true) {
+    if (!isValidUuid(body.botId)) {
       sendJson(res, 400, {
         success: false,
-        error: "preserveSession must be true",
+        error: "Invalid botId."
       });
 
       return;
     }
 
-    await disconnectPairing(true);
+    if (!isValidSessionId(body.sessionId)) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Invalid sessionId."
+      });
+
+      return;
+    }
+
+    if (body.preserveSession !== true) {
+      sendJson(res, 400, {
+        success: false,
+        error: "preserveSession must be true."
+      });
+
+      return;
+    }
+
+    await disconnectPairing(
+      body.botId,
+      body.sessionId,
+      true
+    );
 
     sendJson(res, 200, {
       success: true,
-      message: "Worker disconnected. Saved session preserved.",
+      message: "Pairing socket disconnected. Saved session preserved."
     });
 
     return;
@@ -286,7 +357,7 @@ async function handleRequest(
 
   sendJson(res, 404, {
     success: false,
-    error: "Endpoint not found",
+    error: "Endpoint not found."
   });
 }
 
@@ -298,7 +369,7 @@ const server = createServer((req, res) => {
     if (message === "BODY_TOO_LARGE") {
       sendJson(res, 413, {
         success: false,
-        error: "Request body too large",
+        error: "Request body too large."
       });
 
       return;
@@ -310,7 +381,7 @@ const server = createServer((req, res) => {
     ) {
       sendJson(res, 400, {
         success: false,
-        error: "Invalid JSON request",
+        error: "Invalid JSON request."
       });
 
       return;
@@ -318,12 +389,12 @@ const server = createServer((req, res) => {
 
     console.error(
       "Request processing failed:",
-      message,
+      message
     );
 
     sendJson(res, 500, {
       success: false,
-      error: "Internal server error",
+      error: "Internal server error."
     });
   });
 });
@@ -334,22 +405,27 @@ server.listen(PORT, "0.0.0.0", () => {
   void startHeartbeat()
     .then(() => {
       console.log("Worker heartbeat started.");
+
       console.log(
-        "Pairing-only mode enabled. Saved WhatsApp sessions will not be resumed here."
+        "Pairing-only mode enabled. Saved sessions will not be resumed by this Worker."
       );
     })
     .catch((error: unknown) => {
       console.error(
         "Worker heartbeat startup failed:",
-        error instanceof Error ? error.message : "Unknown error",
+        error instanceof Error
+          ? error.message
+          : "Unknown error"
       );
     });
 });
 
 async function gracefulShutdown(
-  signal: string,
+  signal: string
 ): Promise<void> {
-  if (shuttingDown) return;
+  if (shuttingDown) {
+    return;
+  }
 
   shuttingDown = true;
 
@@ -363,14 +439,13 @@ async function gracefulShutdown(
 
   try {
     await shutdownWorker();
-
     console.log("Worker shutdown completed.");
   } catch (error) {
     console.error(
       "Worker shutdown failed:",
       error instanceof Error
         ? error.message
-        : "Unknown error",
+        : "Unknown error"
     );
   }
 
