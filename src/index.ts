@@ -1,3 +1,4 @@
+
 import {
   createServer,
   type IncomingMessage,
@@ -18,6 +19,10 @@ import {
   startHeartbeat,
   healthSnapshot
 } from "./worker.js";
+
+import {
+  forgetSavedSession
+} from "./session.js";
 
 import { supabase } from "./supabase.js";
 
@@ -255,6 +260,7 @@ async function handleRequest(
     return;
   }
 
+  // All private endpoints require the Worker API token.
   if (!isAuthorized(req)) {
     sendJson(res, 401, {
       success: false,
@@ -264,6 +270,7 @@ async function handleRequest(
     return;
   }
 
+  // Session status endpoint.
   if (
     method === "GET" &&
     pathname === "/status"
@@ -281,6 +288,7 @@ async function handleRequest(
     return;
   }
 
+  // Start QR or Pair Code pairing.
   if (pathname === "/pairing/start") {
     const body = await readJsonBody(req);
 
@@ -338,6 +346,8 @@ async function handleRequest(
     return;
   }
 
+  // Cancel temporary pairing.
+  // Saved WhatsApp authentication is preserved.
   if (pathname === "/pairing/disconnect") {
     const body = await readJsonBody(req);
 
@@ -378,6 +388,44 @@ async function handleRequest(
       success: true,
       message:
         "Pairing socket disconnected. Saved session preserved."
+    });
+
+    return;
+  }
+
+  // Forget saved WhatsApp session.
+  // This endpoint is protected by Worker API authentication.
+  if (pathname === "/session/forget") {
+    const body = await readJsonBody(req);
+
+    if (!isValidUuid(body.botId)) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Invalid botId."
+      });
+
+      return;
+    }
+
+    if (!isValidSessionId(body.sessionId)) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Invalid sessionId."
+      });
+
+      return;
+    }
+
+    await forgetSavedSession(
+      body.botId,
+      body.sessionId
+    );
+
+    sendJson(res, 200, {
+      success: true,
+      status: "logged_out",
+      message:
+        "Saved WhatsApp credentials removed."
     });
 
     return;
@@ -436,12 +484,18 @@ const server = createServer((req, res) => {
         "Stored phone number is invalid.",
         "Pairing request was already claimed or is no longer active.",
         "Invalid bot or session identifier.",
+        "Invalid bot ID.",
+        "Invalid session ID.",
         "Session preservation must be explicitly enabled.",
         "Pairing startup is still in progress. Please retry.",
         "A pairing process already exists for this session.",
         "Worker pairing capacity reached. Please retry later.",
         "This session already contains registered credentials. Create a fresh session to pair again.",
-        "Worker is shutting down."
+        "Worker is shutting down.",
+        "Could not verify the Bot session.",
+        "Could not remove saved WhatsApp credentials.",
+        "Could not update the WhatsApp session status.",
+        "Could not clear the old pairing information."
       ];
 
       if (
