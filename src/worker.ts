@@ -42,9 +42,10 @@ type WorkerMode =
   | "maintenance";
 
 const MAX_ACTIVE_PAIRING_SOCKETS = 5;
+const MAX_RESTART_ATTEMPTS = 2;
+const RESTART_DELAY_MS = 500;
 
 const sockets = new Map<string, ActiveSocket>();
-
 const startingSessions = new Set<string>();
 
 let heartbeatTimer:
@@ -52,7 +53,6 @@ let heartbeatTimer:
   | null = null;
 
 let shuttingDown = false;
-
 let lastHeartbeatAt: string | null = null;
 
 function sessionKey(
@@ -523,13 +523,100 @@ async function flushCredentials(
   }
 }
 
+/**
+ * Restart the temporary socket after WhatsApp requests it.
+ *
+ * This is a controlled recovery path. Registered credentials
+ * are accepted only when reconnecting after restartRequired.
+ */
+function schedulePairingRestart(
+  current: ActiveSocket,
+  allowRegistered: boolean,
+  restartCount: number
+): void {
+  const key = sessionKey(
+    current.botId,
+    current.sessionId
+  );
+
+  if (
+    current.manualStop ||
+    sockets.get(key) !== current ||
+    shuttingDown
+  ) {
+    return;
+  }
+
+  if (restartCount >= MAX_RESTART_ATTEMPTS) {
+    void markFailed(
+      current,
+      "WhatsApp restart limit reached. Please start a new pairing attempt."
+    );
+
+    stopSocket(
+      current,
+      "Pairing restart limit reached."
+    );
+
+    return;
+  }
+
+  stopSocket(
+    current,
+    "WhatsApp requested a pairing restart."
+  );
+
+  const timer = setTimeout(() => {
+    if (shuttingDown) {
+      return;
+    }
+
+    void connectSocket(
+      current.botId,
+      current.sessionId,
+      current.pairingId,
+      current.method,
+      current.phone,
+      current.expiresAt,
+      allowRegistered,
+      restartCount + 1
+    ).catch(async () => {
+      await updatePairing(
+        current,
+        {
+          status: "failed",
+          error_message:
+            "WhatsApp session reconnect failed. Please start a new pairing attempt.",
+          qr_data: null,
+          pairing_code: null
+        }
+      ).catch(() => undefined);
+
+      await updateSession(
+        current,
+        {
+          status: "error"
+        }
+      ).catch(() => undefined);
+
+      console.error(
+        "WhatsApp pairing reconnect failed."
+      );
+    });
+  }, RESTART_DELAY_MS);
+
+  timer.unref();
+}
+
 async function connectSocket(
   botId: string,
   sessionId: string,
   pairingId: string,
   method: PairMethod,
   phone: string | null,
-  expiresAt: number
+  expiresAt: number,
+  allowRegistered = false,
+  restartCount = 0
 ): Promise<void> {
   if (shuttingDown) {
     throw new Error(
@@ -607,7 +694,14 @@ async function connectSocket(
       sessionId
     );
 
-    if (state.creds.registered) {
+    /**
+     * Registered credentials are blocked during normal pairing.
+     * They are accepted only by the restart recovery path.
+     */
+    if (
+      state.creds.registered &&
+      !allowRegistered
+    ) {
       throw new Error(
         "This session already contains registered credentials. Create a fresh session to pair again."
       );
@@ -742,11 +836,15 @@ async function connectSocket(
 
             /**
              * Pairing code request.
+             *
+             * Do not request a second code when recovering
+             * an already registered WhatsApp session.
              */
             if (
               method === "code" &&
               phone &&
-              !active.pairingCodeRequested
+              !active.pairingCodeRequested &&
+              !allowRegistered
             ) {
               active.pairingCodeRequested = true;
 
@@ -919,6 +1017,55 @@ async function connectSocket(
                 update.lastDisconnect?.error
               );
 
+            /**
+             * WhatsApp restart recovery.
+             *
+             * restartRequired is not automatically a pairing
+             * failure. Save credentials, then reconnect using
+             * the same Bot + session + pairing identity.
+             */
+            if (
+              code ===
+              DisconnectReason.restartRequired
+            ) {
+              try {
+                await flushCredentials(active);
+
+                if (
+                  active.manualStop ||
+                  sockets.get(key) !== active
+                ) {
+                  return;
+                }
+
+                const registered =
+                  Boolean(state.creds.registered);
+
+                console.log(
+                  "WhatsApp requested a restart. Credentials saved; reconnect scheduled."
+                );
+
+                schedulePairingRestart(
+                  active,
+                  registered,
+                  restartCount
+                );
+
+              } catch {
+                await markFailed(
+                  active,
+                  "WhatsApp credentials could not be securely saved during restart."
+                );
+
+                stopSocket(
+                  active,
+                  "Pairing restart credential save failed."
+                );
+              }
+
+              return;
+            }
+
             if (active.wasConnected) {
               // Preserve successful saved session.
               await updateSession(
@@ -962,10 +1109,7 @@ async function connectSocket(
 
             await markFailed(
               active,
-              code ===
-                DisconnectReason.restartRequired
-                ? "WhatsApp requested a connection restart. Please start a new pairing attempt."
-                : "WhatsApp connection closed before pairing completed."
+              "WhatsApp connection closed before pairing completed."
             );
 
             stopSocket(
@@ -997,6 +1141,7 @@ async function connectSocket(
     current.expiryTimer.unref();
 
     await updateControl();
+
   } catch (error) {
     if (current) {
       stopSocket(
@@ -1006,6 +1151,7 @@ async function connectSocket(
     }
 
     throw error;
+
   } finally {
     startingSessions.delete(key);
 
