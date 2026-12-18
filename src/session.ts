@@ -60,7 +60,7 @@ export async function forgetSavedSession(
   const { error: sessionError } = await supabase
     .from("jarvis_bot_session_state")
     .update({
-      status: "logged_out",
+      status: "disconnected",
       account_jid: null,
       connected_at: null,
       last_saved_at: null,
